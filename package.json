@@ -1,0 +1,29 @@
+{
+  "name": "mbbank-lsgd-vision",
+  "version": "1.0.0",
+  "description": "Standalone MB Bank transaction history checker using official Go WASM encryption and algorithmic OpenCV + NumPy captcha recognition.",
+  "type": "module",
+  "main": "src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "sync-wasm": "node scripts/sync-wasm.mjs",
+    "build-templates": "python vision/mb-captcha.py --build-templates"
+  },
+  "keywords": [
+    "mbbank",
+    "vietqr",
+    "lsgd",
+    "opencv",
+    "numpy",
+    "wasm",
+    "captcha-vision",
+    "nodejs"
+  ],
+  "license": "MIT"
+}

@@ -1,0 +1,11 @@
+.env
+.env.local
+node_modules/
+tmp/
+assets/
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.log
+*.har
