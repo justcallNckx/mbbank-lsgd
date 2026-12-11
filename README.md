@@ -130,9 +130,9 @@ cp .env.example .env
 
 ---
 
-## Kiểm thử nội bộ
+## Kiểm thử trực tiếp với API MB Bank
 
-Chạy bộ unit test cho helper, thuật toán nhận diện OpenCV + NumPy và luồng xác thực `MbBankClient` (chạy ngoại tuyến, không gọi mạng ngoài):
+Chạy bộ test gọi thẳng API thật của MB Bank (`main.wasm`, warmup Akamai, `getServerTime`, `getCaptchaImage` + giải OpenCV/NumPy; nếu có `MB_USERNAME`, `MB_PASSWORD`, `MB_ACCOUNT_NO` trong `.env` sẽ chạy luôn `doLogin`, LSGD, `getBalance` và kiểm chứng tự đăng nhập lại khi phiên hết hạn):
 
 ```bash
 npm test
