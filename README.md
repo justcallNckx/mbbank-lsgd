@@ -1,37 +1,47 @@
 # mbbank-lsgd-vision
 
-Thư viện gọi API MB Bank Internet Banking (đăng nhập, kiểm tra số dư, lấy lịch sử giao dịch và gọi endpoint tùy chỉnh) chạy bằng Node.js và Python. Thư viện thực thi trực tiếp module mã hóa Go WASM của MB Bank trong `node:vm` và nhận diện captcha bằng thuật toán OpenCV + NumPy thuần (không dùng ONNX, PyTorch hay dịch vụ giải captcha bên thứ ba).
+Thư viện MB Bank Internet Banking cho Node.js và Python, không phụ thuộc package npm bên thứ ba và không cần trình duyệt headless. Thực thi trực tiếp module mã hóa Go WASM của MB Bank trong `node:vm`, giải captcha ảnh bằng thuật toán thị giác máy tính thuần OpenCV + NumPy, và cung cấp đầy đủ công cụ cho doanh nghiệp, hệ thống POS và loa đọc thông báo chuyển khoản thành công.
 
-Thư viện chỉ cung cấp các hàm nghiệp vụ theo yêu cầu (on-demand). Không tự mở vòng lặp polling chạy ngầm — tần suất gọi, lịch chạy, lưu trữ và lọc giao dịch hoàn toàn do người dùng quyết định.
+`MbBankClient` hoạt động hoàn toàn theo yêu cầu (on-demand) như một SDK tiêu chuẩn, không tự tạo tiến trình chạy ngầm. Khi cần nhận biến động số dư độ trễ thấp cho loa thông báo hoặc webhook, người dùng chủ động kích hoạt module `TransferMonitor` tùy chọn và toàn quyền kiểm soát chu kỳ kiểm tra.
 
 ---
 
-## Tổng quan kiến trúc
+## Tính năng chính
+
+| Nhóm tính năng | Thành phần | Mô tả |
+| --- | --- | --- |
+| Lõi MB Bank SDK | `MbBankClient` | Đăng nhập Go `main.wasm` (`window.bder`), tự đồng bộ `DFT`, giải captcha OpenCV + NumPy, tự hồi phiên khi gặp `GW100` / `GW200` / `401` / `403`, tự tải mới WASM khi gặp `ACTPROT_002` |
+| Dữ liệu tài khoản & ngân hàng | `getBalance`, `getAccountBalance`, `getTransactions`, `getCardList`, `getSavingList`, `getLoanList`, `getBankList`, `getExchangeRate`, `request` | Đầy đủ endpoint truy vấn thật từ `online.mbbank.com.vn`, kèm `request()` để gọi mọi endpoint MB khác |
+| Nhận biến động siêu nhanh (tùy chọn) | `TransferMonitor` (`mode: 'balance-delta'`) | Theo dõi số dư bằng API `getBalance` siêu nhẹ (~100 ms); ngay khi `currentBalance` hoặc `availableBalance` thay đổi, lập tức kéo LSGD để phát sự kiện `credit` gần như tức thời mà không làm nghẽn API lịch sử |
+| Giọng đọc thông báo chuyển khoản | `vndToVietnameseWords`, `formatPaymentAnnouncement` | Chuyển đổi chính xác số tiền VND sang chữ tiếng Việt chuẩn ngữ pháp (xử lý `lẻ`, `mươi`, `mốt`, `tư`, `lăm`, `không trăm`, `nghìn`, `triệu`, `tỷ`) để đưa thẳng vào loa thanh toán hoặc động cơ TTS |
+| Sinh mã VietQR chuẩn NAPAS 247 | `buildVietQrPayload`, `buildVietQrImageUrl` | Sinh chuỗi EMVCo QR kèm CRC-16 ngoại tuyến (không cần gọi API ngoài) cho máy in bill / POS, hoặc link ảnh `vietqr.io` |
+| Đẩy sự kiện doanh nghiệp | `createWebhookForwarder` | Gửi JSON webhook kèm chữ ký `HMAC-SHA256` (`X-MB-Signature`) và retry exponential backoff sang POS, ERP, Telegram, Zalo OA hoặc máy chủ loa thông báo |
+
+---
+
+## Kiến trúc hệ thống
 
 ```text
-+-------------------------------------------------------------------+
-|                        Node.js Runtime                            |
-|                                                                   |
-|  1. Warmup /pl/login + /akam          ->  Cookie Jar              |
-|  2. POST getServerTime                ->  DFT = serverTs - local  |
-|  3. POST getCaptchaImage              ->  PNG Base64 (160x50)     |
-|  4. Bridge stdio (src/vision.mjs)     <-> vision/mb-captcha.py    |
-|  5. MD5(password) + main.wasm (bder)  ->  { dataEnc }             |
-|  6. POST /internetbanking/v2.0/doLogin->  sessionId               |
-|  7. client.getBalance / getTransactionHistory / request(...)      |
-+-------------------------------------------------------------------+
++-----------------------------------------------------------------------+
+|                         MbBankClient (SDK)                            |
+|                                                                       |
+|  1. Warmup /pl/login + /akam           -> Cookie Jar                  |
+|  2. POST getServerTime                 -> DFT = serverTs - localSec   |
+|  3. POST getCaptchaImage               -> PNG Base64 (160x50)         |
+|  4. Bridge stdio (src/vision.mjs)      <-> vision/mb-captcha.py       |
+|  5. MD5(password) + main.wasm (bder)   -> { dataEnc }                 |
+|  6. POST /internetbanking/v2.0/doLogin -> sessionId                   |
++-----------------------------------+-----------------------------------+
+                                    |
+         +--------------------------+--------------------------+
+         v                                                     v
+  Gọi trực tiếp (On-demand)                     TransferMonitor (Tùy chọn)
+  - getBalance / getAccountBalance              - Bước 1: getBalance (~100 ms)
+  - getTransactions / getTransactionHistory     - Số dư đổi -> kéo LSGD ngay
+  - getCardList / getSavingList / getLoanList   - Khử trùng lặp (memory / DB)
+  - getBankList / getExchangeRate / request     - Phát event 'credit' + câu TTS
+                                                - Đẩy Webhook HMAC / Loa POS
 ```
-
-### Đặc điểm kỹ thuật
-
-| Thành phần | Cơ chế | Ghi chú |
-| --- | --- | --- |
-| Mã hóa request (`dataEnc`) | Thực thi Go `main.wasm` + `scripts.js` trong sandbox `node:vm` (`window.bder`) | Tự tải mới khi MB cập nhật bản build hoặc chạy `npm run sync-wasm`, không dùng trình duyệt headless |
-| Đồng bộ thời gian (`DFT`) | Tính độ lệch giây `Number(timeStamp) - Math.floor(Date.now() / 1000)` từ `getServerTime` | Tránh lỗi giải mã `ACTPROT_002` khi đồng hồ máy chủ lệch so với MB |
-| Giải captcha ảnh | Python worker chạy qua `stdin/stdout` JSON-lines với OpenCV + NumPy | Tốc độ ~3-5 ms cho ảnh tách rời, tự khởi động lại nếu tiến trình con lỗi |
-| Phục hồi phiên tự động | Tự xóa cookie cũ và đăng nhập lại đơn luồng khi gặp `GW100` / `GW200` / `GW201` / `401` / `403` | Chống đá phiên chéo khi có nhiều request chạy song song |
-| An toàn tài khoản | Phân tách lỗi xác thực cứng (`authFatal: true`) và lỗi mạng/bảo trì (`retryable: true`) | Không tự vòng lặp khi sai mật khẩu hoặc yêu cầu OTP |
-| Phụ thuộc Node.js | Không dùng package bên thứ ba (`dependencies` rỗng) | Dùng hoàn toàn API chuẩn của Node.js >= 20 (`fetch`, `node:vm`, `node:crypto`) |
 
 ---
 
@@ -40,10 +50,13 @@ Thư viện chỉ cung cấp các hàm nghiệp vụ theo yêu cầu (on-demand)
 ```text
 mbbank-lsgd-vision/
 ├── src/
-│   ├── index.mjs           Điểm xuất thư viện
-│   ├── client.mjs          MbBankClient và các hàm tiện ích định dạng/parse
+│   ├── index.mjs           Điểm xuất toàn bộ thư viện
+│   ├── client.mjs          MbBankClient, toàn bộ endpoint MB Bank và hàm parse/chuẩn hóa
+│   ├── monitor.mjs         TransferMonitor (hai tầng balance-delta) và Webhook forwarder
+│   ├── speech.mjs          Đọc số tiền VND tiếng Việt và tạo câu thông báo cho loa TTS
+│   ├── vietqr.mjs          Sinh chuỗi EMVCo VietQR (CRC-16) và URL ảnh VietQR
 │   ├── wasm.mjs            Sandbox node:vm nạp Go main.wasm và gọi window.bder
-│   └── vision.mjs          Cầu nối tiến trình Python qua stdio
+│   └── vision.mjs          Cầu nối tiến trình Python qua stdio (tự khởi động lại nếu lỗi)
 ├── vision/
 │   ├── mb-captcha.py       Thuật toán lọc nhiễu, tách ký tự dính và chấm điểm OpenCV + NumPy
 │   └── mb-templates.npz    Tập vector đặc trưng dựng sẵn từ font DejaVuSans-Bold
@@ -58,17 +71,6 @@ mbbank-lsgd-vision/
 
 ---
 
-## Thuật toán Vision (OpenCV + NumPy)
-
-Ảnh captcha MB Bank có kích thước `160x50` pixel, gồm khung viền đen `1px`, các hình chữ nhật nhiễu màu sáng và 6 ký tự xoay nhẹ trong khoảng `+-16` độ. Bộ giải trong `vision/mb-captcha.py` xử lý qua 4 bước:
-
-1. **Lọc nhiễu miền độ sáng và độ bão hòa màu**: Cắt viền `1px` ngoài cùng, tách mặt nạ chữ đen theo ngưỡng `luminance < 48` kết hợp `chroma < 35`.
-2. **Gom cụm thành phần liên thông và hợp dấu**: Chạy `cv2.connectedComponentsWithStats`, hợp nhất dấu chấm của `i`, `j` vào thân tương ứng theo độ chồng lấn trục hoành.
-3. **Tách ký tự dính bằng cắt khe nghiêng có dẫn hướng nhận diện**: Khi các ký tự chạm nhau thành một khối lớn (ví dụ `MMU`, `QM`, `VH`), tìm tập đường cắt nghiêng quanh thung lũng mật độ cột để tối đa hóa tổng điểm nhận diện.
-4. **Phân loại đa đặc trưng kết hợp hình học bất biến góc quay**: Chuẩn hóa từng ký tự về `32x32`, trích vector cường độ kèm biên Gaussian (`cv2.GaussianBlur`), đối chiếu cosine với tập mẫu xoay `-16..+16` độ của `DejaVuSans-Bold`, cộng điểm khớp số lỗ kín (`cv2.RETR_CCOMP`), tỷ lệ chiều cao hoa/thường và độ đối xứng lật ngang để tách `D` với `O`/`0`.
-
----
-
 ## Yêu cầu hệ thống
 
 - Node.js `>= 20.0.0` (khuyến nghị `22.x`)
@@ -79,20 +81,13 @@ mbbank-lsgd-vision/
 
 ## Cài đặt
 
-### Bước 1: Clone mã nguồn
-
 ```bash
 git clone https://github.com/justcallNckx/mbbank-lsgd-vision.git
 cd mbbank-lsgd-vision
-```
-
-### Bước 2: Cài thư viện Python cho Vision
-
-```bash
 python -m venv .venv
 ```
 
-Kích hoạt môi trường ảo và cài gói:
+Kích hoạt môi trường ảo và cài thư viện Python:
 
 - Windows PowerShell:
   ```powershell
@@ -105,68 +100,145 @@ Kích hoạt môi trường ảo và cài gói:
   pip install -r requirements.txt
   ```
 
-### Bước 3: Đồng bộ file WASM của MB Bank
+Đồng bộ file `main.wasm` và `scripts.js` mới nhất từ MB Bank:
 
 ```bash
 npm run sync-wasm
 ```
 
-Hoặc trích từ file HAR đã thu sẵn:
+Hoặc trích xuất ngoại tuyến từ file HAR:
 
 ```bash
 node scripts/sync-wasm.mjs --from-har path/to/mb.har
 ```
 
-### Bước 4: Cấu hình biến môi trường (tùy chọn)
-
-```bash
-cp .env.example .env
-```
-
 ---
 
-## Cách sử dụng
+## Hướng dẫn sử dụng
 
-Khởi tạo một đối tượng `MbBankClient` với thông tin tài khoản, sau đó gọi trực tiếp các phương thức cần dùng:
+### 1. Dùng như SDK gọi theo yêu cầu (không polling ngầm)
 
 ```js
-import { MbBankClient, formatMbDate, parseMbAmount } from './src/index.mjs';
+import { MbBankClient, formatMbDate } from './src/index.mjs';
 
 const mb = new MbBankClient({
   username: process.env.MB_USERNAME,
   password: process.env.MB_PASSWORD,
   deviceId: process.env.MB_DEVICE_ID,
-  fpr: process.env.MB_FPR,
   timeoutMs: 15000,
 });
 
 try {
-  const balance = await mb.getBalance();
-  console.log('Danh sach tai khoan:', balance.acct_list);
+  const account = await mb.getAccountBalance(process.env.MB_ACCOUNT_NO);
+  console.log('So du:', account.currentBalance, account.currency);
 
-  const transactions = await mb.getTransactionHistory({
+  const credits = await mb.getTransactions({
     accountNo: process.env.MB_ACCOUNT_NO,
-    fromDate: new Date(Date.now() - 86400_000),
-    toDate: new Date(),
+    fromDate: formatMbDate(),
+    toDate: formatMbDate(),
+    type: 'credit',
   });
 
-  for (const tx of transactions) {
-    const credit = parseMbAmount(tx.creditAmount);
-    if (credit > 0) {
-      console.log(tx.transactionDate, credit, tx.refNo, tx.description);
-    }
+  for (const tx of credits) {
+    console.log(tx.transactionDate, tx.amount, tx.refNo, tx.description);
   }
 } finally {
   mb.close();
 }
 ```
 
-### Gọi endpoint MB Bank tùy chỉnh
+### 2. Nhận thông báo chuyển khoản tức thì cho loa đọc giọng nói (POS / Cửa hàng)
 
-Dùng `mb.request(path, payload)` để gọi bất kỳ API POST nào khác của `online.mbbank.com.vn` mà vẫn tái sử dụng `sessionId`, cookie jar, `refNo` và cơ chế tự đăng nhập lại khi phiên hết hạn:
+`TransferMonitor` với chế độ `balance-delta` chỉ gọi `getBalance` siêu nhẹ theo chu kỳ bạn cấu hình; ngay khi phát hiện số dư thay đổi sẽ kéo ngay giao dịch mới nhất và xuất sẵn chuỗi câu đọc tiếng Việt (`event.announcement`):
 
 ```js
-const data = await mb.request('/api/retail-accountms/accountms/getBalance', {});
+import {
+  MbBankClient,
+  createTransferMonitor,
+  createWebhookForwarder,
+} from './src/index.mjs';
+
+const mb = new MbBankClient({
+  username: process.env.MB_USERNAME,
+  password: process.env.MB_PASSWORD,
+  deviceId: process.env.MB_DEVICE_ID,
+});
+
+const sendWebhook = createWebhookForwarder({
+  url: 'https://pos.example.com/webhooks/mbbank',
+  secret: process.env.WEBHOOK_SECRET,
+});
+
+const monitor = createTransferMonitor(mb, {
+  accountNo: process.env.MB_ACCOUNT_NO,
+  mode: 'balance-delta',
+  intervalMs: 4000,
+  jitterMs: 400,
+  skipInitial: true,
+  speechOptions: {
+    prefix: 'Thanh toán thành công. Đã nhận',
+    includeSender: false,
+  },
+});
+
+monitor.on('credit', async (event) => {
+  console.log('Nhan tien:', event.amount, event.refNo);
+  console.log('Noi dung doc loa:', event.announcement);
+  await sendWebhook(event);
+});
+
+monitor.on('paused', (err) => {
+  console.error('Tam dung do loi xac thuc:', err.mbCode, err.message);
+});
+
+monitor.on('error', (err, state) => {
+  console.error('Loi tam thoi:', err.message, 'streak:', state.failStreak);
+});
+
+monitor.start();
+
+process.once('SIGINT', () => {
+  monitor.stop();
+  mb.close();
+});
+```
+
+Khi cần kiểm tra ngay lập tức theo thao tác thu ngân hoặc nút bấm của khách hàng, gọi trực tiếp `await monitor.checkNow()`.
+
+### 3. Đọc số tiền tiếng Việt và sinh mã VietQR ngoại tuyến
+
+```js
+import {
+  buildVietQrPayload,
+  buildVietQrImageUrl,
+  formatPaymentAnnouncement,
+  vndToVietnameseWords,
+} from './src/index.mjs';
+
+console.log(vndToVietnameseWords(125500));
+console.log(formatPaymentAnnouncement({ amount: 150000 }));
+
+const rawQr = buildVietQrPayload({
+  accountNo: '105262',
+  amount: 150000,
+  description: 'BAN 05',
+});
+
+const qrImageUrl = buildVietQrImageUrl({
+  accountNo: '105262',
+  amount: 150000,
+  description: 'BAN 05',
+  accountName: 'CUA HANG ABC',
+});
+```
+
+### 4. Gọi endpoint MB Bank tùy chỉnh
+
+```js
+const cards = await mb.getCardList();
+const savings = await mb.getSavingList();
+const rates = await mb.getExchangeRate();
+const custom = await mb.request('/api/retail_web/common/getCustInfo', {});
 ```
 
 ---
@@ -177,86 +249,71 @@ const data = await mb.request('/api/retail-accountms/accountms/getBalance', {});
 
 | Tùy chọn | Kiểu | Mặc định | Mô tả |
 | --- | --- | --- | --- |
-| `username` | `string` | `''` | Tên đăng nhập MB Internet Banking (có thể truyền riêng khi gọi hàm) |
-| `password` | `string` | `''` | Mật khẩu dạng plain text hoặc chuỗi MD5 32 ký tự hex |
+| `username` | `string` | `''` | Tên đăng nhập MB Internet Banking |
+| `password` | `string` | `''` | Mật khẩu gốc hoặc chuỗi MD5 32 ký tự hex |
 | `deviceId` | `string` | Tự sinh | Mã thiết bị cố định dạng `<hex8>-mbib-0000-0000-<ts>` |
 | `fpr` | `string` | `''` | Chuỗi `ibAuthen2faString` nếu tài khoản cần định danh thiết bị |
-| `timeoutMs` | `number` | `15000` | Thời gian chờ tối đa (ms) cho mỗi HTTP request |
-| `idleRefreshMs` | `number` | `780000` | Tự làm mới phiên sau N ms rảnh (đặt `0` để chỉ đăng nhập lại khi MB báo hết phiên) |
-| `maxCaptchaAttempts` | `number` | `4` | Số lần thử tối đa khi captcha bị từ chối (`GW283`) |
-| `fetchFn` | `Function` | `globalThis.fetch` | Hàm `fetch` tùy chỉnh (dùng khi cần gắn proxy hoặc logger) |
-| `wasm` | `object` | Tự tạo | Instance từ `createMbWasmEncryptor()` |
-| `vision` | `object` | Tự tạo | Instance từ `createMbVisionSolver()` hoặc bộ giải captcha tùy chỉnh |
+| `timeoutMs` | `number` | `15000` | Thời gian chờ tối đa (ms) cho mỗi request |
+| `idleRefreshMs` | `number` | `780000` | Chủ động làm mới phiên sau N ms rảnh (đặt `0` để chỉ đăng nhập lại khi MB báo hết phiên) |
+| `maxCaptchaAttempts` | `number` | `4` | Số lần thử lại tối đa khi captcha không khớp (`GW283`) |
+| `fetchFn` | `Function` | `globalThis.fetch` | Hàm `fetch` tùy chỉnh (dùng khi đi qua proxy hoặc gắn bộ đo) |
+| `wasm` / `vision` | `object` | Tự tạo | Cho phép thay thế runtime WASM hoặc bộ giải captcha riêng |
 
-### Các phương thức chính
+### Phương thức của `MbBankClient`
 
-| Phương thức | Mô tả |
+| Nhóm | Phương thức |
 | --- | --- |
-| `warmup(force?)` | Tải trang `/pl/login` và script `/akam` để khởi tạo cookie jar |
-| `getServerTime(deviceId?, force?)` | Lấy mốc thời gian máy chủ MB và tính độ lệch `DFT` |
-| `getCaptchaImage(deviceId?)` | Lấy chuỗi PNG base64 captcha mới |
-| `solveCaptcha(imageBase64)` | Giải ảnh captcha bằng bộ OpenCV + NumPy |
-| `login(opts?)` | Đăng nhập và lưu `sessionId` vào client |
-| `getBalance(opts?)` | Trả về dữ liệu số dư và danh sách tài khoản |
-| `getTransactionHistory({ accountNo, fromDate?, toDate? })` | Trả về mảng `transactionHistoryList` (`fromDate`/`toDate` nhận `Date`, timestamp hoặc `'DD/MM/YYYY'`) |
-| `request(path, payload?, opts?)` | Gọi POST có xác thực tới endpoint bất kỳ trên `online.mbbank.com.vn` |
-| `clearSession(clearCookies?)` | Xóa `sessionId` và cookie đang lưu trong bộ nhớ |
-| `close()` | Dừng tiến trình Python vision khi không còn dùng client |
+| Phiên & bảo mật | `warmup(force?)`, `getServerTime(deviceId?, force?)`, `getCaptchaImage(deviceId?)`, `solveCaptcha(b64)`, `login(opts?)`, `checkConnection(opts?)`, `logout(opts?)`, `clearSession(clearCookies?)`, `close()` |
+| Số dư & LSGD | `getBalance(opts?)`, `getAccountBalance(accountNo, opts?)`, `getSourceAccounts(opts?)`, `getTransactionHistory({ accountNo, fromDate?, toDate? })`, `getTransactions({ accountNo, fromDate?, toDate?, type? })`, `getCardTransactionHistory({ accountNo, fromDate?, toDate? })` |
+| Sản phẩm & danh mục | `getUserInfo()`, `getCustomerInfo()`, `getCardList()`, `getSavingList()`, `getInterestRate({ currency? })`, `getLoanList()`, `getBalanceLoyalty()`, `getBankList()`, `getDomesticBankList()`, `getBeneficiaryList()`, `getExchangeRate({ date? })` |
+| Mở rộng | `request(path, payload?, opts?)` |
 
-### Hàm tiện ích
+### Tùy chọn của `createTransferMonitor(client, options)`
 
-- `formatMbDate(input?)`: Định dạng `Date` hoặc timestamp sang `'DD/MM/YYYY'` theo múi giờ `UTC+7`.
-- `parseMbTxTime(str, fallbackMs?)`: Chuyển chuỗi thời gian giao dịch của MB sang epoch ms.
-- `parseMbAmount(raw)`: Chuẩn hóa số tiền dạng chuỗi (kể cả có dấu phẩy) sang số nguyên.
-- `md5Hex(text)`, `generateMbDeviceId()`, `makeMbRefNo(userId?)`, `formatMbTimestamp()`.
+| Tùy chọn | Mặc định | Mô tả |
+| --- | --- | --- |
+| `accountNo` | Bắt buộc | Số tài khoản cần theo dõi biến động |
+| `mode` | `'balance-delta'` | `'balance-delta'` (kiểm tra số dư siêu nhẹ, chỉ gọi LSGD khi số dư đổi) hoặc `'history'` |
+| `intervalMs` | `5000` | Khoảng cách giữa các nhịp kiểm tra (do người dùng toàn quyền cấu hình) |
+| `jitterMs` | `500` | Độ trễ ngẫu nhiên (ms) tránh nhịp request đều tuyệt đối |
+| `historySyncEvery` | `12` | Số nhịp `balance-delta` sẽ quét đối chiếu LSGD định kỳ một lần (phòng trường hợp 1 lệnh vào và 1 lệnh ra triệt tiêu số dư) |
+| `lookbackDays` | `2` | Số ngày lùi lại để không lọt giao dịch vắt qua mốc `00:00` |
+| `skipInitial` | `true` | Bỏ qua các giao dịch đã có sẵn trong ngày trước khi bật monitor |
+| `dedupStore` | `null` | Đối tượng `{ has(id), add(id, tx) }` (hỗ trợ async) để lưu mã giao dịch vào Redis / SQLite / PostgreSQL, chống đọc lặp khi khởi động lại |
+| `filter` | `null` | Hàm `(tx) => boolean` lọc trước khi phát sự kiện `credit` |
+| `speechOptions` | `{}` | Tùy chỉnh câu đọc (`prefix`, `currencyWord`, `includeSender`, `includeDescription`, `template`) |
 
 ---
 
 ## Kiểm thử trực tiếp với API MB Bank
 
-Chạy bộ test gọi thẳng API thật của MB Bank (`main.wasm`, warmup Akamai, `getServerTime`, `getCaptchaImage` + giải OpenCV/NumPy; nếu có `MB_USERNAME`, `MB_PASSWORD`, `MB_ACCOUNT_NO` trong `.env` sẽ chạy thêm `doLogin`, `getTransactionHistory`, `getBalance` và kiểm chứng tự đăng nhập lại khi phiên hết hạn):
-
 ```bash
 npm test
 ```
 
----
-
-## Dựng lại tập mẫu Vision (tùy chọn)
-
-Kho mã nguồn đã đính kèm sẵn `vision/mb-templates.npz`. Nếu muốn tạo lại trên máy đích sau khi cài font `DejaVuSans-Bold`:
-
-```bash
-npm run build-templates
-```
-
-Chạy thử trực tiếp trên file PNG captcha từ dòng lệnh:
-
-```bash
-python vision/mb-captcha.py path/to/captcha.png
-```
+Bộ kiểm thử chạy trực tiếp trên `online.mbbank.com.vn` (`main.wasm`, warmup Akamai, `getServerTime`, 3 lượt `getCaptchaImage` + giải OpenCV/NumPy) cùng kiểm thử đọc số tiền tiếng Việt và EMVCo VietQR. Nếu cấu hình đủ `MB_USERNAME`, `MB_PASSWORD`, `MB_ACCOUNT_NO` trong `.env`, bộ test chạy thêm đăng nhập thật, `getAccountBalance`, `getTransactions`, kiểm chứng tự hồi phiên khi phiên bị hủy và `monitor.checkNow()`.
 
 ---
 
 ## Bảng mã lỗi MB Bank thường gặp
 
-| Mã lỗi | Thuộc tính lỗi | Nguyên nhân và xử lý của thư viện |
+| Mã lỗi | Xử lý của thư viện | Nguyên nhân |
 | --- | --- | --- |
-| `ACTPROT_002` | Tự xử lý | Server không giải mã được `dataEnc` do lệch `DFT` hoặc `main.wasm` đổi bản build; tự đồng bộ lại `getServerTime`, tải `main.wasm` mới và thử lại |
-| `GW283` | Tự xử lý | Captcha không khớp; tự tải ảnh mới và thử lại tối đa `maxCaptchaAttempts` lần |
-| `GW100` / `GW200` / `GW201` / `401` / `403` | Tự xử lý | Phiên hết hạn, bị đá phiên do đăng nhập nơi khác hoặc cookie hết hạn; tự xóa cookie cũ và đăng nhập lại một lần theo khóa đơn luồng |
-| `GW17` / `GW18` / `GW21` / `GW59` | `authFatal: true` | Sai thông tin đăng nhập, tài khoản bị khóa hoặc chưa bật Internet Banking; ném lỗi ngay để ứng dụng phía trên xử lý |
-| `GW912` / `GW913` / `GW925` | `authFatal: true` | Yêu cầu xác thực thiết bị lạ hoặc SmartOTP; dùng cố định `deviceId` kèm `fpr` |
-| `GW999` / `GW1010` / `5xx` / timeout | `retryable: true` | Hệ thống MB bảo trì hoặc lỗi mạng tạm thời; thử lại 1 lần rồi ném lỗi để ứng dụng tự quyết định lịch gọi tiếp theo |
+| `ACTPROT_002` | Tự đồng bộ `getServerTime`, tải `main.wasm` mới và thử lại | Lệch đồng hồ `DFT` hoặc MB vừa cập nhật bản build WASM |
+| `GW283` | Tự tải ảnh captcha mới và thử lại tối đa `maxCaptchaAttempts` lần | Mã captcha không khớp |
+| `GW100` / `GW200` / `GW201` / `401` / `403` | Tự xóa cookie cũ và đăng nhập lại đơn luồng (không đá phiên chéo) | Phiên hết hạn (idle > 1000s), bị đăng nhập từ thiết bị khác hoặc cookie Akamai hết hạn |
+| `GW17` / `GW18` / `GW21` / `GW59` | Ném lỗi `authFatal: true`; `TransferMonitor` tự phát `paused` và dừng | Sai mật khẩu, sai tài khoản hoặc tài khoản bị khóa |
+| `GW912` / `GW913` / `GW925` | Ném lỗi `authFatal: true` | Yêu cầu xác thực thiết bị lạ hoặc SmartOTP |
+| `GW999` / `GW1010` / `5xx` / timeout | Retry 1 lần, ném `retryable: true`; `TransferMonitor` tự giãn nhịp backoff | Hệ thống MB bảo trì hoặc lỗi đường truyền tạm thời |
 
 ---
 
-## Lưu ý bảo mật
+## Lưu ý triển khai cho doanh nghiệp
 
-- Không commit file `.env`, file `.har` có chứa cookie phiên hoặc thông tin tài khoản thật lên kho công khai.
-- Giữ cố định một `MB_DEVICE_ID` cho mỗi môi trường chạy để tránh phát sinh cảnh báo thiết bị lạ.
-- Tự đặt giãn cách hợp lý giữa các lần gọi (tránh spam request liên tục gây timeout hoặc bị Akamai chặn tạm thời).
-- Chỉ sử dụng mã nguồn này trên tài khoản ngân hàng thuộc quyền sở hữu hợp pháp của bạn.
+- Luôn truyền `dedupStore` (Redis hoặc bảng SQL có khóa `UNIQUE(tx_id)`) cho `TransferMonitor` khi chạy production để không đọc lặp hoặc ghi có hai lần sau khi restart.
+- Giữ cố định một `MB_DEVICE_ID` cho mỗi tài khoản ngân hàng và không đăng nhập song song cùng tài khoản trên nhiều máy chủ khác nhau để tránh MB đá phiên liên tục.
+- Khi dùng chế độ `balance-delta`, chỉ gọi `getBalance` nhẹ cho tới khi số dư biến động rồi mới kéo LSGD, giúp giảm mạnh tải và hạn chế timeout so với việc gọi thẳng LSGD liên tục.
+- Không commit file `.env` hoặc file `.har` chứa phiên thật lên kho mã nguồn công khai.
 
 ---
 

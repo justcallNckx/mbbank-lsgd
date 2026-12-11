@@ -69,6 +69,36 @@ export function parseMbAmount(raw) {
   return Number.isFinite(num) ? Math.round(num) : 0;
 }
 
+export function normalizeMbTransaction(tx, fallbackMs = Date.now()) {
+  const creditAmount = parseMbAmount(tx?.creditAmount);
+  const debitAmount = parseMbAmount(tx?.debitAmount);
+  const isCredit = creditAmount > 0;
+  const amount = isCredit ? creditAmount : debitAmount;
+  const description = `${tx?.description || ''} ${tx?.addDescription || ''}`.trim();
+  const refNo = String(tx?.refNo || tx?.docId || '').trim();
+  const transactionDate = String(tx?.transactionDate || tx?.postingDate || '').trim();
+  const id = refNo
+    ? `mb:${refNo}`
+    : `mb:${transactionDate}:${amount}:${createHash('sha256').update(description).digest('hex').slice(0, 12)}`;
+  return {
+    id,
+    refNo,
+    type: isCredit ? 'credit' : 'debit',
+    amount,
+    creditAmount,
+    debitAmount,
+    availableBalance: parseMbAmount(tx?.availableBalance),
+    currency: String(tx?.currency || 'VND'),
+    description,
+    transactionDate,
+    timestampMs: parseMbTxTime(transactionDate, fallbackMs),
+    benAccountNo: String(tx?.benAccountNo || '').trim(),
+    benAccountName: String(tx?.benAccountName || '').trim(),
+    bankName: String(tx?.bankName || '').trim(),
+    raw: tx,
+  };
+}
+
 function extractSetCookies(headers) {
   if (!headers) return [];
   if (typeof headers.getSetCookie === 'function') return headers.getSetCookie();
@@ -495,7 +525,7 @@ export class MbBankClient {
     const data = await this.request(
       '/api/retail-transactionms/transactionms/get-account-transaction-history',
       {
-        accountNo,
+        accountNo: String(accountNo).trim(),
         fromDate: formatMbDate(fromDate),
         toDate: formatMbDate(toDate),
       },
@@ -504,8 +534,114 @@ export class MbBankClient {
     return Array.isArray(data.transactionHistoryList) ? data.transactionHistoryList : [];
   }
 
+  async getTransactions({ accountNo, fromDate = formatMbDate(), toDate = formatMbDate(), type = 'all', ...opts } = {}) {
+    const rawList = await this.getTransactionHistory({ accountNo, fromDate, toDate, ...opts });
+    const nowMs = Date.now();
+    const list = rawList.map((tx) => normalizeMbTransaction(tx, nowMs));
+    if (type === 'credit') return list.filter((tx) => tx.type === 'credit');
+    if (type === 'debit') return list.filter((tx) => tx.type === 'debit');
+    return list;
+  }
+
+  async getCardTransactionHistory({ accountNo, fromDate = formatMbDate(), toDate = formatMbDate(), ...opts } = {}) {
+    if (!accountNo) throw new Error('accountNo is required');
+    const data = await this.request(
+      '/api/retail_web/common/getTransactionHistory',
+      {
+        accountNo: String(accountNo).trim(),
+        fromDate: formatMbDate(fromDate),
+        toDate: formatMbDate(toDate),
+        historyNumber: '',
+        historyType: 'DATE_RANGE',
+        type: 'CARD',
+      },
+      opts,
+    );
+    return Array.isArray(data.transactionHistoryList) ? data.transactionHistoryList : [];
+  }
+
   async getBalance(opts = {}) {
     return this.request('/api/retail-accountms/accountms/getBalance', {}, opts);
+  }
+
+  async getAccountBalance(accountNo, opts = {}) {
+    const data = await this.getBalance(opts);
+    const target = String(accountNo || '').trim();
+    const list = Array.isArray(data.acct_list) ? data.acct_list : [];
+    const hit = target ? list.find((a) => String(a.acctNo || '').trim() === target) : list[0];
+    if (!hit) return null;
+    return {
+      accountNo: String(hit.acctNo || ''),
+      accountName: String(hit.acctNm || ''),
+      currency: String(hit.ccyCd || 'VND'),
+      currentBalance: parseMbAmount(hit.currentBalance),
+      availableBalance: parseMbAmount(hit.availableBalance ?? hit.currentBalance),
+      raw: hit,
+    };
+  }
+
+  async getSourceAccounts(opts = {}) {
+    return this.request('/api/retail-accountms/accountms/getSourceAccount', {}, opts);
+  }
+
+  async getUserInfo(opts = {}) {
+    return this.request('/api/retail_web/internetbanking/getUserInfo', {}, opts);
+  }
+
+  async getCustomerInfo(opts = {}) {
+    return this.request('/api/retail_web/common/getCustInfo', {}, opts);
+  }
+
+  async getCardList(opts = {}) {
+    return this.request('/api/retail_web/card/getList', {}, opts);
+  }
+
+  async getSavingList(opts = {}) {
+    return this.request('/api/retail-savingms/saving/v3.0/getList', {}, opts);
+  }
+
+  async getInterestRate({ currency = 'VND', ...opts } = {}) {
+    return this.request('/api/retail-savingms/saving/v2/getInterestRate', { currency }, opts);
+  }
+
+  async getLoanList(opts = {}) {
+    return this.request('/api/retail-onlineloanms/loan/getList', {}, opts);
+  }
+
+  async getBalanceLoyalty(opts = {}) {
+    return this.request('/api/retail_web/loyalty/getBalanceLoyalty', {}, opts);
+  }
+
+  async getBankList(opts = {}) {
+    return this.request('/api/retail_web/common/v1.0/get-bank-list', {}, opts);
+  }
+
+  async getDomesticBankList(opts = {}) {
+    return this.request('/api/retail_web/common/getDomesticBankList', {}, opts);
+  }
+
+  async getBeneficiaryList(opts = {}) {
+    return this.request('/api/retail-beneficiaryms/beneficiary/v1.1/getFavorBeneficiaryList', {}, opts);
+  }
+
+  async getExchangeRate({ date = formatMbDate(), ...opts } = {}) {
+    return this.request('/api/retail_web/common/exchangeRate', { date: formatMbDate(date) }, opts);
+  }
+
+  async checkConnection(opts = {}) {
+    return this.request('/api/retail_web/common/doCheckConnection', {}, opts);
+  }
+
+  async logout(opts = {}) {
+    if (!this.sessionId) {
+      this.clearSession(true);
+      return { ok: true };
+    }
+    try {
+      return await this.request('/api/retail_web/common/doLogout', {}, opts);
+    } finally {
+      this.clearSession(true);
+    }
   }
 
   close() {

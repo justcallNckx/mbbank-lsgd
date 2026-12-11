@@ -5,12 +5,18 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   MbBankClient,
+  buildVietQrImageUrl,
+  buildVietQrPayload,
+  crc16CcittFalse,
   createMbVisionSolver,
   createMbWasmEncryptor,
+  createTransferMonitor,
   formatMbDate,
+  formatPaymentAnnouncement,
   md5Hex,
   parseMbAmount,
   parseMbTxTime,
+  vndToVietnameseWords,
 } from '../src/index.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -31,12 +37,34 @@ function loadEnvFile() {
 
 loadEnvFile();
 
-test('helpers parse MB timestamps, dates, amounts, and MD5 hashes', () => {
+test('helpers parse MB dates, amounts, Vietnamese TTS speech, and EMVCo VietQR', () => {
   assert.equal(md5Hex('hello'), '5d41402abc4b2a76b9719d911017c592');
   assert.equal(parseMbAmount('104,000'), 104000);
   assert.equal(formatMbDate('11/12/2026'), '11/12/2026');
   assert.equal(formatMbDate(new Date(Date.UTC(2026, 11, 10, 12, 30, 0))), '10/12/2026');
   assert.equal(parseMbTxTime('10/12/2026 19:30:00'), Date.UTC(2026, 11, 10, 12, 30, 0));
+
+  assert.equal(vndToVietnameseWords(50000), 'năm mươi nghìn');
+  assert.equal(vndToVietnameseWords(105000), 'một trăm lẻ năm nghìn');
+  assert.equal(vndToVietnameseWords(125500), 'một trăm hai mươi lăm nghìn năm trăm');
+  assert.equal(vndToVietnameseWords(2500000), 'hai triệu năm trăm nghìn');
+  assert.equal(vndToVietnameseWords(1000050), 'một triệu không trăm năm mươi');
+  assert.equal(vndToVietnameseWords(1000000000), 'một tỷ');
+
+  assert.equal(
+    formatPaymentAnnouncement({ amount: 150000 }),
+    'Thanh toán thành công. Đã nhận một trăm năm mươi nghìn đồng.',
+  );
+
+  const qr = buildVietQrPayload({ accountNo: '105262', amount: 150000, description: 'DONHANG01' });
+  assert.ok(qr.startsWith('00020101021238'));
+  assert.ok(qr.includes('970422'));
+  assert.ok(qr.includes('5303704'));
+  assert.ok(qr.includes('5406150000'));
+  assert.equal(qr.slice(-4), crc16CcittFalse(qr.slice(0, -4)));
+
+  const qrUrl = buildVietQrImageUrl({ accountNo: '105262', amount: 150000, description: 'DONHANG01' });
+  assert.ok(qrUrl.startsWith('https://img.vietqr.io/image/MB-105262-compact2.png?'));
 });
 
 test('real MB Bank Go WASM main.wasm downloads, boots, and encrypts payload', async () => {
@@ -72,7 +100,7 @@ test('real MB Bank warmup, getServerTime DFT, getCaptchaImage, and OpenCV+NumPy 
   }
 });
 
-test('real MB Bank login, LSGD, getBalance, and live expired-session recovery', {
+test('real MB Bank login, balance, LSGD, expired-session recovery, and monitor checkNow', {
   skip: !(process.env.MB_USERNAME && process.env.MB_PASSWORD && process.env.MB_ACCOUNT_NO),
 }, async () => {
   const client = new MbBankClient({
@@ -83,7 +111,7 @@ test('real MB Bank login, LSGD, getBalance, and live expired-session recovery', 
   });
   try {
     const today = formatMbDate();
-    const list = await client.getTransactionHistory({
+    const list = await client.getTransactions({
       accountNo: process.env.MB_ACCOUNT_NO,
       fromDate: today,
       toDate: today,
@@ -91,13 +119,22 @@ test('real MB Bank login, LSGD, getBalance, and live expired-session recovery', 
     assert.ok(Array.isArray(list));
     assert.ok(client.sessionId.length > 10);
 
-    const bal1 = await client.getBalance();
-    assert.equal(bal1.result?.ok, true);
+    const bal1 = await client.getAccountBalance(process.env.MB_ACCOUNT_NO);
+    assert.ok(bal1 && bal1.accountNo === String(process.env.MB_ACCOUNT_NO));
 
     client.sessionId = 'expired-invalid-session-token';
     const bal2 = await client.getBalance();
     assert.equal(bal2.result?.ok, true);
     assert.notEqual(client.sessionId, 'expired-invalid-session-token');
+
+    const monitor = createTransferMonitor(client, {
+      accountNo: process.env.MB_ACCOUNT_NO,
+      mode: 'balance-delta',
+      skipInitial: true,
+    });
+    const init = await monitor.checkNow();
+    assert.equal(init.skipped, false);
+    assert.equal(typeof init.balance, 'number');
   } finally {
     client.close();
   }
