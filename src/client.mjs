@@ -72,8 +72,28 @@ export class MbBankClient {
     this.dftKey = '0';
     this.dftAt = 0;
     this.sessionId = '';
+    this.sessionAt = 0;
+    this.lastActivityAt = 0;
     this.warmedAt = 0;
     this.loginPromise = null;
+  }
+
+  _isSessionExpired(status, data) {
+    const code = String(data?.result?.responseCode || '');
+    const msg = String(data?.result?.message || '');
+    if (status === 401 || status === 403) return true;
+    if (['GW100', 'GW200', 'GW201', 'GW401', 'SESSION_EXPIRED', 'SESSION_INVALID'].includes(code)) return true;
+    if (status === 400 && /session|phiên|refno/i.test(msg)) return true;
+    return /invalid session|session.*expir|phiên.*không hợp lệ|hết hạn phiên/i.test(msg);
+  }
+
+  _invalidateSession() {
+    this.sessionId = '';
+    this.sessionAt = 0;
+    this.lastActivityAt = 0;
+    this.dftKey = '0';
+    this.dftAt = 0;
+    this.warmedAt = 0;
   }
 
   _cookieHeader() {
@@ -218,6 +238,8 @@ export class MbBankClient {
         const msg = data?.result?.message || `HTTP ${res.status}`;
         if (data?.result?.ok && data?.sessionId) {
           this.sessionId = data.sessionId;
+          this.sessionAt = Date.now();
+          this.lastActivityAt = this.sessionAt;
           return { sessionId: data.sessionId, cust: data.cust || null, captchaMs: cap.ms, attempt };
         }
         if (code === 'GW283' || /captcha|capcha/i.test(msg)) {
@@ -236,21 +258,18 @@ export class MbBankClient {
     return this.loginPromise;
   }
 
-  async getTransactionHistory({ username, password, accountNo, fromDate, toDate, deviceId = this.deviceId, fpr = '' }) {
-    const callHistory = async () => {
+  async _authedPost(path, buildBody, { username, password, deviceId = this.deviceId, fpr = '' }) {
+    const idleMs = this.lastActivityAt ? Date.now() - this.lastActivityAt : 0;
+    if (this.sessionId && idleMs > 14 * 60_000) {
+      this._invalidateSession();
+    }
+    const execOnce = async () => {
       if (!this.sessionId) {
         await this.login({ username, password, deviceId, fpr });
       }
       const refNo = makeMbRefNo(username);
-      const body = {
-        accountNo,
-        fromDate,
-        toDate,
-        sessionId: this.sessionId,
-        refNo,
-        deviceIdCommon: deviceId,
-      };
-      const res = await this.fetchFn(`${MB_ORIGIN}/api/retail-transactionms/transactionms/get-account-transaction-history`, {
+      const body = buildBody(refNo, this.sessionId, deviceId);
+      const res = await this.fetchFn(`${MB_ORIGIN}${path}`, {
         method: 'POST',
         headers: this._headers(refNo, deviceId, { RefNo: refNo, Deviceid: deviceId }),
         body: JSON.stringify(body),
@@ -261,17 +280,25 @@ export class MbBankClient {
       return { status: res.status, data };
     };
 
-    let out = await callHistory();
-    const code = out.data?.result?.responseCode || '';
-    const ok = Boolean(out.data?.result?.ok);
-    if (!ok && (out.status === 401 || ['GW200', 'GW201', 'GW401', 'SESSION_EXPIRED'].includes(code) || /session/i.test(out.data?.result?.message || ''))) {
-      this.sessionId = '';
-      this.dftKey = '0';
-      this.dftAt = 0;
+    let out = await execOnce();
+    if (!out.data?.result?.ok && this._isSessionExpired(out.status, out.data)) {
+      this._invalidateSession();
+      await this.warmup(true);
       await this.login({ username, password, deviceId, fpr });
-      out = await callHistory();
+      out = await execOnce();
     }
+    if (out.data?.result?.ok) {
+      this.lastActivityAt = Date.now();
+    }
+    return out;
+  }
 
+  async getTransactionHistory({ username, password, accountNo, fromDate, toDate, deviceId = this.deviceId, fpr = '' }) {
+    const out = await this._authedPost(
+      '/api/retail-transactionms/transactionms/get-account-transaction-history',
+      (refNo, sessionId, devId) => ({ accountNo, fromDate, toDate, sessionId, refNo, deviceIdCommon: devId }),
+      { username, password, deviceId, fpr },
+    );
     if (!out.data?.result?.ok) {
       const c = out.data?.result?.responseCode || out.status;
       const m = out.data?.result?.message || 'Transaction history request failed';
@@ -281,18 +308,17 @@ export class MbBankClient {
   }
 
   async getBalance({ username, password, deviceId = this.deviceId, fpr = '' }) {
-    if (!this.sessionId) {
-      await this.login({ username, password, deviceId, fpr });
+    const out = await this._authedPost(
+      '/api/retail-accountms/accountms/getBalance',
+      (refNo, sessionId, devId) => ({ sessionId, refNo, deviceIdCommon: devId }),
+      { username, password, deviceId, fpr },
+    );
+    if (!out.data?.result?.ok) {
+      const c = out.data?.result?.responseCode || out.status;
+      const m = out.data?.result?.message || 'Balance request failed';
+      throw Object.assign(new Error(`MB balance error (${c}): ${m}`), { mbCode: String(c) });
     }
-    const refNo = makeMbRefNo(username);
-    const res = await this.fetchFn(`${MB_ORIGIN}/api/retail-accountms/accountms/getBalance`, {
-      method: 'POST',
-      headers: this._headers(refNo, deviceId, { RefNo: refNo, Deviceid: deviceId }),
-      body: JSON.stringify({ sessionId: this.sessionId, refNo, deviceIdCommon: deviceId }),
-      signal: AbortSignal.timeout(10000),
-    });
-    this._absorbCookies(res);
-    return res.json();
+    return out.data;
   }
 
   watchTransfers({ username, password, accountNo, fpr = '', lookbackDays = 2, intervalMs = 15000, matchPattern = /NS[A-F0-9]{10}/gi, onCredit, onError }) {

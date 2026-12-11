@@ -70,6 +70,7 @@ test('MbBankClient handles DFT drift, GW283 retry, transaction history, and GW21
   const capB64 = synthesizeCaptchaBase64('9yvd7G');
   let loginCalls = 0;
   let forceWrongPass = false;
+  let expireBalanceOnce = true;
 
   const mockWasm = {
     async encryptPayload(payloadObj, dft) {
@@ -107,7 +108,7 @@ test('MbBankClient handles DFT drift, GW283 retry, transaction history, and GW21
       if (loginCalls === 1) {
         return new Response(JSON.stringify({ result: { ok: false, responseCode: 'GW283', message: 'Capcha code is invalid' } }), { status: 200 });
       }
-      return new Response(JSON.stringify({ result: { ok: true, responseCode: '00' }, sessionId: 'sid-ok' }), { status: 200 });
+      return new Response(JSON.stringify({ result: { ok: true, responseCode: '00' }, sessionId: `sid-${loginCalls}` }), { status: 200 });
     }
     if (u.includes('/get-account-transaction-history')) {
       return new Response(JSON.stringify({
@@ -116,6 +117,13 @@ test('MbBankClient handles DFT drift, GW283 retry, transaction history, and GW21
           { refNo: 'FT001', creditAmount: '50000', debitAmount: '0', transactionDate: '10/12/2026 20:00:00', description: 'TOPUP NSA1B2C3D4E5' },
         ],
       }), { status: 200 });
+    }
+    if (u.includes('/accountms/getBalance')) {
+      if (expireBalanceOnce) {
+        expireBalanceOnce = false;
+        return new Response(JSON.stringify({ result: { ok: false, responseCode: 'GW100', message: 'Invalid session' } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ result: { ok: true, responseCode: '00' }, acct_list: [{ acctNo: '0123456789' }] }), { status: 200 });
     }
     return new Response('{}', { status: 404 });
   };
@@ -133,6 +141,10 @@ test('MbBankClient handles DFT drift, GW283 retry, transaction history, and GW21
     assert.equal(loginCalls, 2);
     assert.equal(list.length, 1);
     assert.equal(list[0].refNo, 'FT001');
+
+    const bal = await client.getBalance({ username: '0987654321', password: 'pass123' });
+    assert.equal(bal.result.ok, true);
+    assert.equal(loginCalls, 3);
 
     client.sessionId = '';
     forceWrongPass = true;
