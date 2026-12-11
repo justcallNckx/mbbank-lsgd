@@ -6,7 +6,7 @@ const MB_ORIGIN = 'https://online.mbbank.com.vn';
 const MB_BASIC_AUTH = 'Basic RU1CUkVUQUlMV0VCOlNEMjM0ZGZnMzQlI0BGR0AzNHNmc2RmNDU4NDNm';
 const MB_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
 const ICT_OFFSET_MS = 7 * 3600 * 1000;
-const DEFAULT_IDLE_REFRESH_MS = 13 * 60_000;
+const DEFAULT_IDLE_REFRESH_MS = 8 * 60_000;
 const DEFAULT_TIMEOUT_MS = 15_000;
 
 const AUTH_FATAL_CODES = new Set([
@@ -153,6 +153,10 @@ export class MbBankClient {
     this.sessionAt = 0;
     this.lastActivityAt = 0;
     this.warmedAt = 0;
+    this.cust = null;
+    this.defaultAccount = '';
+    this._serverIdleMs = 0;
+    this._bankListCache = null;
     this.loginPromise = null;
     this._recoverPromise = null;
     this._wasmRefreshedAt = 0;
@@ -211,6 +215,9 @@ export class MbBankClient {
     this.sessionId = '';
     this.sessionAt = 0;
     this.lastActivityAt = 0;
+    this.cust = null;
+    this.defaultAccount = '';
+    this._serverIdleMs = 0;
     this._sessionFingerprint = '';
     this.dftKey = '0';
     this.dftAt = 0;
@@ -398,6 +405,10 @@ export class MbBankClient {
           this.sessionId = data.sessionId;
           this.sessionAt = Date.now();
           this.lastActivityAt = this.sessionAt;
+          this.cust = data.cust || null;
+          this.defaultAccount = String(data.cust?.defaultAccount?.acctNo || data.cust?.chrgAcctCd || '').trim();
+          const maxSec = Number(data.cust?.maxInactiveInterval || 0);
+          this._serverIdleMs = maxSec > 120 ? (maxSec - 90) * 1000 : 0;
           this._sessionFingerprint = this._credFingerprint({ username, password: passHash, deviceId });
           return { sessionId: data.sessionId, cust: data.cust || null, captchaMs: cap.ms, attempt };
         }
@@ -470,7 +481,10 @@ export class MbBankClient {
       this.clearSession(true);
     }
     const idleMs = this.lastActivityAt ? Date.now() - this.lastActivityAt : 0;
-    if (this.sessionId && this.idleRefreshMs > 0 && idleMs > this.idleRefreshMs) {
+    const effectiveIdleLimit = this.idleRefreshMs > 0
+      ? (this._serverIdleMs > 0 ? Math.min(this.idleRefreshMs, this._serverIdleMs) : this.idleRefreshMs)
+      : 0;
+    if (this.sessionId && effectiveIdleLimit > 0 && idleMs > effectiveIdleLimit) {
       await this._recoverSession(this.sessionId, creds);
     }
 
@@ -580,8 +594,34 @@ export class MbBankClient {
     };
   }
 
-  async getSourceAccounts(opts = {}) {
-    return this.request('/api/retail-accountms/accountms/getSourceAccount', {}, opts);
+  async getSourceAccounts({ serviceCode = 'TRANSFER', ...opts } = {}) {
+    return this.request('/api/retail-accountms/accountms/getSourceAccount', { serviceCode }, opts);
+  }
+
+  async inquiryAccountName({
+    creditAccount,
+    bankCode = 'MB',
+    creditAccountType = 'ACCOUNT',
+    debitAccount = '',
+    remark = '',
+    ...opts
+  } = {}) {
+    if (!creditAccount) throw new Error('creditAccount is required');
+    if (!this.sessionId) {
+      await this.login(this._resolveCreds(opts));
+    }
+    const debit = String(debitAccount || this.defaultAccount || '').trim();
+    return this.request(
+      '/api/retail_web/transfer/v1.0/inquiry-account-name',
+      {
+        creditAccount: String(creditAccount).trim(),
+        creditAccountType,
+        bankCode: String(bankCode).trim(),
+        debitAccount: debit,
+        remark: String(remark || ''),
+      },
+      opts,
+    );
   }
 
   async getUserInfo(opts = {}) {
@@ -600,8 +640,12 @@ export class MbBankClient {
     return this.request('/api/retail-savingms/saving/v3.0/getList', {}, opts);
   }
 
-  async getInterestRate({ currency = 'VND', ...opts } = {}) {
-    return this.request('/api/retail-savingms/saving/v2/getInterestRate', { currency }, opts);
+  async getInterestRate({ fn = 'MO_SO', currency = 'VND', product = 'BASE10', ...opts } = {}) {
+    return this.request(
+      '/api/retail-savingms/saving/v2/getInterestRate',
+      { function: fn, currency, product },
+      opts,
+    );
   }
 
   async getLoanList(opts = {}) {
@@ -613,15 +657,59 @@ export class MbBankClient {
   }
 
   async getBankList(opts = {}) {
-    return this.request('/api/retail_web/common/v1.0/get-bank-list', {}, opts);
+    const data = await this.request('/api/retail_web/common/v1.0/get-bank-list', {}, opts);
+    if (Array.isArray(data?.listBank)) this._bankListCache = data.listBank;
+    return data;
+  }
+
+  async findBank(query, opts = {}) {
+    const q = String(query || '').trim().toLowerCase();
+    if (!q) return null;
+    if (!this._bankListCache) {
+      await this.getBankList(opts);
+    }
+    const list = this._bankListCache || [];
+    return (
+      list.find((b) =>
+        String(b.smlCode || '').toLowerCase() === q ||
+        String(b.bankCode || '').toLowerCase() === q ||
+        String(b.bankId || '').toLowerCase() === q,
+      ) ||
+      list.find((b) =>
+        String(b.shortbankName || '').toLowerCase().includes(q) ||
+        String(b.bankName || '').toLowerCase().includes(q) ||
+        String(b.bankNameEN || '').toLowerCase().includes(q),
+      ) ||
+      null
+    );
   }
 
   async getDomesticBankList(opts = {}) {
     return this.request('/api/retail_web/common/getDomesticBankList', {}, opts);
   }
 
+  async getBeneficiaries({ type = 'TRANSFER', ...opts } = {}) {
+    return this.request('/api/retail_web/common/getBeneficiary', { type }, opts);
+  }
+
+  async getFavorBeneficiaryList({ transactionType = 'TRANSFER', searchType = 'MOST', ...opts } = {}) {
+    return this.request(
+      '/api/retail-beneficiaryms/beneficiary/v1.1/getFavorBeneficiaryList',
+      { transactionType, searchType },
+      opts,
+    );
+  }
+
   async getBeneficiaryList(opts = {}) {
-    return this.request('/api/retail-beneficiaryms/beneficiary/v1.1/getFavorBeneficiaryList', {}, opts);
+    return this.getFavorBeneficiaryList(opts);
+  }
+
+  async getBulkPaymentStatus(opts = {}) {
+    return this.request('/api/retail-bulkpaymentms/getBulkPaymentStatus', {}, opts);
+  }
+
+  async getBiometricStatus(opts = {}) {
+    return this.request('/api/retail-go-ekycms/v1.0/verify-biometric-nfc-transaction', {}, opts);
   }
 
   async getExchangeRate({ date = formatMbDate(), ...opts } = {}) {

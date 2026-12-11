@@ -11,7 +11,7 @@ Thư viện MB Bank Internet Banking cho Node.js và Python, không phụ thuộ
 | Nhóm tính năng | Thành phần | Mô tả |
 | --- | --- | --- |
 | Lõi MB Bank SDK | `MbBankClient` | Đăng nhập Go `main.wasm` (`window.bder`), tự đồng bộ `DFT`, giải captcha OpenCV + NumPy, tự hồi phiên khi gặp `GW100` / `GW200` / `401` / `403`, tự tải mới WASM khi gặp `ACTPROT_002` |
-| Dữ liệu tài khoản & ngân hàng | `getBalance`, `getAccountBalance`, `getTransactions`, `getCardList`, `getSavingList`, `getLoanList`, `getBankList`, `getExchangeRate`, `request` | Đầy đủ endpoint truy vấn thật từ `online.mbbank.com.vn`, kèm `request()` để gọi mọi endpoint MB khác |
+| Dữ liệu tài khoản & ngân hàng | `getBalance`, `getAccountBalance`, `getTransactions`, `inquiryAccountName`, `getCardList`, `getSavingList`, `getLoanList`, `getBankList`, `findBank`, `getBeneficiaries`, `getBulkPaymentStatus`, `getBiometricStatus`, `request` | Đầy đủ endpoint truy vấn thật từ `online.mbbank.com.vn` (bao gồm tra cứu tên chủ tài khoản 118 ngân hàng), kèm `request()` để gọi mọi endpoint MB khác |
 | Nhận biến động siêu nhanh (tùy chọn) | `TransferMonitor` (`mode: 'balance-delta'`) | Theo dõi số dư bằng API `getBalance` siêu nhẹ (~100 ms); ngay khi `currentBalance` hoặc `availableBalance` thay đổi, lập tức kéo LSGD để phát sự kiện `credit` gần như tức thời mà không làm nghẽn API lịch sử |
 | Giọng đọc thông báo chuyển khoản | `vndToVietnameseWords`, `formatPaymentAnnouncement` | Chuyển đổi chính xác số tiền VND sang chữ tiếng Việt chuẩn ngữ pháp (xử lý `lẻ`, `mươi`, `mốt`, `tư`, `lăm`, `không trăm`, `nghìn`, `triệu`, `tỷ`) để đưa thẳng vào loa thanh toán hoặc động cơ TTS |
 | Sinh mã VietQR chuẩn NAPAS 247 | `buildVietQrPayload`, `buildVietQrImageUrl` | Sinh chuỗi EMVCo QR kèm CRC-16 ngoại tuyến (không cần gọi API ngoài) cho máy in bill / POS, hoặc link ảnh `vietqr.io` |
@@ -232,12 +232,22 @@ const qrImageUrl = buildVietQrImageUrl({
 });
 ```
 
-### 4. Gọi endpoint MB Bank tùy chỉnh
+### 4. Tra cứu tên chủ tài khoản & gọi các endpoint MB Bank khác
 
 ```js
+const lookup = await mb.inquiryAccountName({
+  creditAccount: '0123456789',
+  bankCode: 'MB',
+});
+console.log('Chu tai khoan:', lookup.benName, lookup.transferType);
+
+const vcb = await mb.findBank('970436');
 const cards = await mb.getCardList();
 const savings = await mb.getSavingList();
-const rates = await mb.getExchangeRate();
+const beneficiaries = await mb.getBeneficiaries({ type: 'TRANSFER' });
+const favors = await mb.getFavorBeneficiaryList({ transactionType: 'TRANSFER', searchType: 'MOST' });
+const bulk = await mb.getBulkPaymentStatus();
+const ekyc = await mb.getBiometricStatus();
 const custom = await mb.request('/api/retail_web/common/getCustInfo', {});
 ```
 
@@ -254,7 +264,7 @@ const custom = await mb.request('/api/retail_web/common/getCustInfo', {});
 | `deviceId` | `string` | Tự sinh | Mã thiết bị cố định dạng `<hex8>-mbib-0000-0000-<ts>` |
 | `fpr` | `string` | `''` | Chuỗi `ibAuthen2faString` nếu tài khoản cần định danh thiết bị |
 | `timeoutMs` | `number` | `15000` | Thời gian chờ tối đa (ms) cho mỗi request |
-| `idleRefreshMs` | `number` | `780000` | Chủ động làm mới phiên sau N ms rảnh (đặt `0` để chỉ đăng nhập lại khi MB báo hết phiên) |
+| `idleRefreshMs` | `number` | `480000` | Chủ động làm mới phiên sau N ms rảnh, tự căn theo `maxInactiveInterval` (600s) từ MB (đặt `0` để chỉ đăng nhập lại khi MB báo hết phiên) |
 | `maxCaptchaAttempts` | `number` | `4` | Số lần thử lại tối đa khi captcha không khớp (`GW283`) |
 | `fetchFn` | `Function` | `globalThis.fetch` | Hàm `fetch` tùy chỉnh (dùng khi đi qua proxy hoặc gắn bộ đo) |
 | `wasm` / `vision` | `object` | Tự tạo | Cho phép thay thế runtime WASM hoặc bộ giải captcha riêng |
@@ -263,9 +273,10 @@ const custom = await mb.request('/api/retail_web/common/getCustInfo', {});
 
 | Nhóm | Phương thức |
 | --- | --- |
-| Phiên & bảo mật | `warmup(force?)`, `getServerTime(deviceId?, force?)`, `getCaptchaImage(deviceId?)`, `solveCaptcha(b64)`, `login(opts?)`, `checkConnection(opts?)`, `logout(opts?)`, `clearSession(clearCookies?)`, `close()` |
-| Số dư & LSGD | `getBalance(opts?)`, `getAccountBalance(accountNo, opts?)`, `getSourceAccounts(opts?)`, `getTransactionHistory({ accountNo, fromDate?, toDate? })`, `getTransactions({ accountNo, fromDate?, toDate?, type? })`, `getCardTransactionHistory({ accountNo, fromDate?, toDate? })` |
-| Sản phẩm & danh mục | `getUserInfo()`, `getCustomerInfo()`, `getCardList()`, `getSavingList()`, `getInterestRate({ currency? })`, `getLoanList()`, `getBalanceLoyalty()`, `getBankList()`, `getDomesticBankList()`, `getBeneficiaryList()`, `getExchangeRate({ date? })` |
+| Phiên & bảo mật | `warmup(force?)`, `getServerTime(deviceId?, force?)`, `getCaptchaImage(deviceId?)`, `solveCaptcha(b64)`, `login(opts?)`, `getBiometricStatus()`, `checkConnection(opts?)`, `logout(opts?)`, `clearSession(clearCookies?)`, `close()` |
+| Số dư & LSGD | `getBalance(opts?)`, `getAccountBalance(accountNo, opts?)`, `getSourceAccounts({ serviceCode? })`, `getTransactionHistory({ accountNo, fromDate?, toDate? })`, `getTransactions({ accountNo, fromDate?, toDate?, type? })`, `getCardTransactionHistory({ accountNo, fromDate?, toDate? })` |
+| Tra cứu & thụ hưởng | `inquiryAccountName({ creditAccount, bankCode?, creditAccountType?, debitAccount?, remark? })`, `getBankList()`, `findBank(query)`, `getDomesticBankList()`, `getBeneficiaries({ type? })`, `getFavorBeneficiaryList({ transactionType?, searchType? })`, `getBulkPaymentStatus()` |
+| Sản phẩm & thông tin | `getUserInfo()`, `getCustomerInfo()`, `getCardList()`, `getSavingList()`, `getInterestRate({ fn?, currency?, product? })`, `getLoanList()`, `getBalanceLoyalty()`, `getExchangeRate({ date? })` |
 | Mở rộng | `request(path, payload?, opts?)` |
 
 ### Tùy chọn của `createTransferMonitor(client, options)`
@@ -301,7 +312,7 @@ Bộ kiểm thử chạy trực tiếp trên `online.mbbank.com.vn` (`main.wasm`
 | --- | --- | --- |
 | `ACTPROT_002` | Tự đồng bộ `getServerTime`, tải `main.wasm` mới và thử lại | Lệch đồng hồ `DFT` hoặc MB vừa cập nhật bản build WASM |
 | `GW283` | Tự tải ảnh captcha mới và thử lại tối đa `maxCaptchaAttempts` lần | Mã captcha không khớp |
-| `GW100` / `GW200` / `GW201` / `401` / `403` | Tự xóa cookie cũ và đăng nhập lại đơn luồng (không đá phiên chéo) | Phiên hết hạn (idle > 1000s), bị đăng nhập từ thiết bị khác hoặc cookie Akamai hết hạn |
+| `GW100` / `GW200` / `GW201` / `401` / `403` | Tự xóa cookie cũ và đăng nhập lại đơn luồng (không đá phiên chéo) | Phiên hết hạn (server `maxInactiveInterval` 600s), bị đăng nhập từ thiết bị khác hoặc cookie Akamai hết hạn |
 | `GW17` / `GW18` / `GW21` / `GW59` | Ném lỗi `authFatal: true`; `TransferMonitor` tự phát `paused` và dừng | Sai mật khẩu, sai tài khoản hoặc tài khoản bị khóa |
 | `GW912` / `GW913` / `GW925` | Ném lỗi `authFatal: true` | Yêu cầu xác thực thiết bị lạ hoặc SmartOTP |
 | `GW999` / `GW1010` / `5xx` / timeout | Retry 1 lần, ném `retryable: true`; `TransferMonitor` tự giãn nhịp backoff | Hệ thống MB bảo trì hoặc lỗi đường truyền tạm thời |
