@@ -1,12 +1,12 @@
 # mbbank-lsgd-vision
 
-Công cụ kiểm tra lịch sử giao dịch (LSGD) MB Bank Internet Banking chạy bằng Node.js và Python, kết hợp thực thi trực tiếp module mã hóa Go WASM của MB Bank trong `node:vm` và bộ nhận diện captcha bằng thuật toán thị giác máy tính thuần OpenCV + NumPy (không dùng ONNX, PyTorch hay dịch vụ giải captcha bên thứ ba).
+Thư viện gọi API MB Bank Internet Banking (đăng nhập, kiểm tra số dư, lấy lịch sử giao dịch và gọi endpoint tùy chỉnh) chạy bằng Node.js và Python. Thư viện thực thi trực tiếp module mã hóa Go WASM của MB Bank trong `node:vm` và nhận diện captcha bằng thuật toán OpenCV + NumPy thuần (không dùng ONNX, PyTorch hay dịch vụ giải captcha bên thứ ba).
+
+Thư viện chỉ cung cấp các hàm nghiệp vụ theo yêu cầu (on-demand). Không tự mở vòng lặp polling chạy ngầm — tần suất gọi, lịch chạy, lưu trữ và lọc giao dịch hoàn toàn do người dùng quyết định.
 
 ---
 
 ## Tổng quan kiến trúc
-
-Dự án tách bạch hai lớp xử lý để giữ tốc độ phản hồi thấp, dễ bảo trì và không phụ thuộc trình duyệt headless:
 
 ```text
 +-------------------------------------------------------------------+
@@ -18,20 +18,20 @@ Dự án tách bạch hai lớp xử lý để giữ tốc độ phản hồi th
 |  4. Bridge stdio (src/vision.mjs)     <-> vision/mb-captcha.py    |
 |  5. MD5(password) + main.wasm (bder)  ->  { dataEnc }             |
 |  6. POST /internetbanking/v2.0/doLogin->  sessionId               |
-|  7. POST get-account-transaction-hist ->  transactionHistoryList  |
+|  7. client.getBalance / getTransactionHistory / request(...)      |
 +-------------------------------------------------------------------+
 ```
 
-### Đặc điểm kỹ thuật chính
+### Đặc điểm kỹ thuật
 
 | Thành phần | Cơ chế | Ghi chú |
 | --- | --- | --- |
-| Mã hóa request (`dataEnc`) | Thực thi Go `main.wasm` + `scripts.js` trong sandbox `node:vm` (`window.bder`) | Tự đồng bộ bản build mới qua `npm run sync-wasm`, không dùng Puppeteer/Playwright |
+| Mã hóa request (`dataEnc`) | Thực thi Go `main.wasm` + `scripts.js` trong sandbox `node:vm` (`window.bder`) | Tự tải mới khi MB cập nhật bản build hoặc chạy `npm run sync-wasm`, không dùng trình duyệt headless |
 | Đồng bộ thời gian (`DFT`) | Tính độ lệch giây `Number(timeStamp) - Math.floor(Date.now() / 1000)` từ `getServerTime` | Tránh lỗi giải mã `ACTPROT_002` khi đồng hồ máy chủ lệch so với MB |
-| Giải captcha ảnh | Python worker chạy bền qua `stdin/stdout` JSON-lines với OpenCV + NumPy | Tốc độ ~3-5 ms cho ảnh tách rời, không tốn phí API và không nạp trọng số mạng nơ-ron |
-| An toàn tài khoản | Tự retry tối đa 4 lần khi gặp `GW283`, tự tải mới `main.wasm` khi gặp `ACTPROT_002`, backoff khi MB bảo trì (`5xx`/`GW999`), và chỉ ngắt cứng khi gặp lỗi xác thực (`GW17`, `GW18`, `GW21`, `GW59`, OTP) | Ngăn vòng lặp đăng nhập sai gây khóa tài khoản mà không tắt nhầm khi mạng chập chờn |
-| Duy trì phiên | Chủ động làm mới phiên sau 13 phút rảnh (dưới ngưỡng 1000 giây của MB), khóa đơn luồng chống đá phiên chéo khi nhiều request đồng thời hết hạn, và hỗ trợ `startKeepAlive()` | Tránh hiện tượng bị out phiên đột ngột trong quá trình polling dài hạn |
-| Phụ thuộc Node.js | Không dùng package bên thứ ba (`dependencies` rỗng) | Sử dụng hoàn toàn API chuẩn của Node.js >= 20 (`fetch`, `node:vm`, `node:crypto`) |
+| Giải captcha ảnh | Python worker chạy qua `stdin/stdout` JSON-lines với OpenCV + NumPy | Tốc độ ~3-5 ms cho ảnh tách rời, tự khởi động lại nếu tiến trình con lỗi |
+| Phục hồi phiên tự động | Tự xóa cookie cũ và đăng nhập lại đơn luồng khi gặp `GW100` / `GW200` / `GW201` / `401` / `403` | Chống đá phiên chéo khi có nhiều request chạy song song |
+| An toàn tài khoản | Phân tách lỗi xác thực cứng (`authFatal: true`) và lỗi mạng/bảo trì (`retryable: true`) | Không tự vòng lặp khi sai mật khẩu hoặc yêu cầu OTP |
+| Phụ thuộc Node.js | Không dùng package bên thứ ba (`dependencies` rỗng) | Dùng hoàn toàn API chuẩn của Node.js >= 20 (`fetch`, `node:vm`, `node:crypto`) |
 
 ---
 
@@ -40,17 +40,17 @@ Dự án tách bạch hai lớp xử lý để giữ tốc độ phản hồi th
 ```text
 mbbank-lsgd-vision/
 ├── src/
-│   ├── index.mjs           Điểm xuất thư viện dùng chung
-│   ├── client.mjs          MbBankClient, cookie jar, login, LSGD, getBalance và watcher
+│   ├── index.mjs           Điểm xuất thư viện
+│   ├── client.mjs          MbBankClient và các hàm tiện ích định dạng/parse
 │   ├── wasm.mjs            Sandbox node:vm nạp Go main.wasm và gọi window.bder
-│   └── vision.mjs          Cầu nối tiến trình Python bền vững qua stdio
+│   └── vision.mjs          Cầu nối tiến trình Python qua stdio
 ├── vision/
 │   ├── mb-captcha.py       Thuật toán lọc nhiễu, tách ký tự dính và chấm điểm OpenCV + NumPy
 │   └── mb-templates.npz    Tập vector đặc trưng dựng sẵn từ font DejaVuSans-Bold
 ├── scripts/
 │   └── sync-wasm.mjs       Tải mới scripts.js + main.wasm từ MB hoặc trích từ file HAR
 ├── test/
-│   └── suite.test.mjs      Bộ kiểm thử tự động cho helper, vision và luồng client
+│   └── suite.test.mjs      Bộ kiểm thử trực tiếp với API thật của MB Bank
 ├── .env.example            Mẫu biến môi trường
 ├── requirements.txt        Thư viện Python cần thiết
 └── package.json
@@ -60,20 +60,20 @@ mbbank-lsgd-vision/
 
 ## Thuật toán Vision (OpenCV + NumPy)
 
-Ảnh captcha MB Bank có kích thước `160x50` pixel, gồm khung viền đen `1px`, các hình chữ nhật nhiễu đường mảnh màu sáng và 6 ký tự xoay nhẹ trong khoảng `+-16` độ. Bộ giải trong `vision/mb-captcha.py` xử lý qua 4 bước tuần tự:
+Ảnh captcha MB Bank có kích thước `160x50` pixel, gồm khung viền đen `1px`, các hình chữ nhật nhiễu màu sáng và 6 ký tự xoay nhẹ trong khoảng `+-16` độ. Bộ giải trong `vision/mb-captcha.py` xử lý qua 4 bước:
 
-1. **Lọc nhiễu miền độ sáng và độ bão hòa màu**: Cắt viền `1px` ngoài cùng, tách mặt nạ chữ đen thuần theo ngưỡng `luminance < 48` kết hợp `chroma < 35`. Các đường khung nhiễu có độ sáng tối thiểu cao hơn nhiều nên bị triệt tiêu hoàn toàn mà không làm mòn nét chữ.
-2. **Gom cụm thành phần liên thông và hợp dấu**: Chạy `cv2.connectedComponentsWithStats`, hợp nhất phần dấu chấm phía trên các ký tự như `i`, `j` vào thân dọc tương ứng dựa trên độ chồng lấn trục hoành.
-3. **Tách ký tự dính bằng cắt khe nghiêng có dẫn hướng nhận diện**: Khi các chữ rộng chạm nhau thành một khối lớn (ví dụ cụm 2 hoặc 3 chữ như `MMU`, `QM`, `VH`), thuật toán tìm tập đường cắt thẳng có độ nghiêng `-0.18..+0.18` quanh các thung lũng mật độ cột và chọn tổ hợp lát cắt tối đa hóa tổng điểm nhận diện.
-4. **Phân loại đa đặc trưng kết hợp hình học bất biến góc quay**: Chuẩn hóa từng ký tự về khung `32x32`, trích vector cường độ không gian kèm đường biên làm mịn Gaussian (`cv2.GaussianBlur`), đối chiếu cosine với tập mẫu xoay `-16..+16` độ của `DejaVuSans-Bold`, cộng điểm khớp số lỗ kín từ cây contour (`cv2.RETR_CCOMP`), chiều cao x-height cho các cặp hoa/thường và độ đối xứng lật ngang (`IoU` sau khử xoay) để tách triệt để cặp dễ nhầm như `D` và `O`/`0`.
+1. **Lọc nhiễu miền độ sáng và độ bão hòa màu**: Cắt viền `1px` ngoài cùng, tách mặt nạ chữ đen theo ngưỡng `luminance < 48` kết hợp `chroma < 35`.
+2. **Gom cụm thành phần liên thông và hợp dấu**: Chạy `cv2.connectedComponentsWithStats`, hợp nhất dấu chấm của `i`, `j` vào thân tương ứng theo độ chồng lấn trục hoành.
+3. **Tách ký tự dính bằng cắt khe nghiêng có dẫn hướng nhận diện**: Khi các ký tự chạm nhau thành một khối lớn (ví dụ `MMU`, `QM`, `VH`), tìm tập đường cắt nghiêng quanh thung lũng mật độ cột để tối đa hóa tổng điểm nhận diện.
+4. **Phân loại đa đặc trưng kết hợp hình học bất biến góc quay**: Chuẩn hóa từng ký tự về `32x32`, trích vector cường độ kèm biên Gaussian (`cv2.GaussianBlur`), đối chiếu cosine với tập mẫu xoay `-16..+16` độ của `DejaVuSans-Bold`, cộng điểm khớp số lỗ kín (`cv2.RETR_CCOMP`), tỷ lệ chiều cao hoa/thường và độ đối xứng lật ngang để tách `D` với `O`/`0`.
 
 ---
 
 ## Yêu cầu hệ thống
 
-- Node.js phiên bản `>= 20.0.0` (khuyến nghị `22.x`)
-- Python phiên bản `>= 3.10`
-- Các thư viện Python liệt kê trong `requirements.txt` (`opencv-python`, `numpy`, `Pillow`)
+- Node.js `>= 20.0.0` (khuyến nghị `22.x`)
+- Python `>= 3.10`
+- Các thư viện Python trong `requirements.txt` (`opencv-python`, `numpy`, `Pillow`)
 
 ---
 
@@ -88,20 +88,18 @@ cd mbbank-lsgd-vision
 
 ### Bước 2: Cài thư viện Python cho Vision
 
-Khuyến nghị tạo môi trường ảo riêng:
-
 ```bash
 python -m venv .venv
 ```
 
-Kích hoạt môi trường ảo và cài đặt gói:
+Kích hoạt môi trường ảo và cài gói:
 
-- Trên Windows PowerShell:
+- Windows PowerShell:
   ```powershell
   .\.venv\Scripts\Activate.ps1
   pip install -r requirements.txt
   ```
-- Trên Linux / macOS:
+- Linux / macOS:
   ```bash
   source .venv/bin/activate
   pip install -r requirements.txt
@@ -109,13 +107,11 @@ Kích hoạt môi trường ảo và cài đặt gói:
 
 ### Bước 3: Đồng bộ file WASM của MB Bank
 
-Tải trực tiếp `scripts.js` và `main.wasm` mới nhất vào thư mục `assets/` (thư mục này đã được đưa vào `.gitignore`):
-
 ```bash
 npm run sync-wasm
 ```
 
-Hoặc trích xuất ngoại tuyến từ file HAR đã thu sẵn trên trình duyệt:
+Hoặc trích từ file HAR đã thu sẵn:
 
 ```bash
 node scripts/sync-wasm.mjs --from-har path/to/mb.har
@@ -123,82 +119,105 @@ node scripts/sync-wasm.mjs --from-har path/to/mb.har
 
 ### Bước 4: Cấu hình biến môi trường (tùy chọn)
 
-Sao chép file mẫu và điền thông tin tài khoản vào `.env`:
-
 ```bash
 cp .env.example .env
 ```
 
 ---
 
-## Kiểm thử trực tiếp với API MB Bank
+## Cách sử dụng
 
-Chạy bộ test gọi thẳng API thật của MB Bank (`main.wasm`, warmup Akamai, `getServerTime`, `getCaptchaImage` + giải OpenCV/NumPy; nếu có `MB_USERNAME`, `MB_PASSWORD`, `MB_ACCOUNT_NO` trong `.env` sẽ chạy luôn `doLogin`, LSGD, `getBalance` và kiểm chứng tự đăng nhập lại khi phiên hết hạn):
+Khởi tạo một đối tượng `MbBankClient` với thông tin tài khoản, sau đó gọi trực tiếp các phương thức cần dùng:
 
-```bash
-npm test
+```js
+import { MbBankClient, formatMbDate, parseMbAmount } from './src/index.mjs';
+
+const mb = new MbBankClient({
+  username: process.env.MB_USERNAME,
+  password: process.env.MB_PASSWORD,
+  deviceId: process.env.MB_DEVICE_ID,
+  fpr: process.env.MB_FPR,
+  timeoutMs: 15000,
+});
+
+try {
+  const balance = await mb.getBalance();
+  console.log('Danh sach tai khoan:', balance.acct_list);
+
+  const transactions = await mb.getTransactionHistory({
+    accountNo: process.env.MB_ACCOUNT_NO,
+    fromDate: new Date(Date.now() - 86400_000),
+    toDate: new Date(),
+  });
+
+  for (const tx of transactions) {
+    const credit = parseMbAmount(tx.creditAmount);
+    if (credit > 0) {
+      console.log(tx.transactionDate, credit, tx.refNo, tx.description);
+    }
+  }
+} finally {
+  mb.close();
+}
+```
+
+### Gọi endpoint MB Bank tùy chỉnh
+
+Dùng `mb.request(path, payload)` để gọi bất kỳ API POST nào khác của `online.mbbank.com.vn` mà vẫn tái sử dụng `sessionId`, cookie jar, `refNo` và cơ chế tự đăng nhập lại khi phiên hết hạn:
+
+```js
+const data = await mb.request('/api/retail-accountms/accountms/getBalance', {});
 ```
 
 ---
 
-## Tích hợp dạng thư viện
+## Tham chiếu API
 
-### Đọc LSGD theo yêu cầu
+### `new MbBankClient(options)`
 
-```js
-import { MbBankClient, formatMbDate } from './src/index.mjs';
+| Tùy chọn | Kiểu | Mặc định | Mô tả |
+| --- | --- | --- | --- |
+| `username` | `string` | `''` | Tên đăng nhập MB Internet Banking (có thể truyền riêng khi gọi hàm) |
+| `password` | `string` | `''` | Mật khẩu dạng plain text hoặc chuỗi MD5 32 ký tự hex |
+| `deviceId` | `string` | Tự sinh | Mã thiết bị cố định dạng `<hex8>-mbib-0000-0000-<ts>` |
+| `fpr` | `string` | `''` | Chuỗi `ibAuthen2faString` nếu tài khoản cần định danh thiết bị |
+| `timeoutMs` | `number` | `15000` | Thời gian chờ tối đa (ms) cho mỗi HTTP request |
+| `idleRefreshMs` | `number` | `780000` | Tự làm mới phiên sau N ms rảnh (đặt `0` để chỉ đăng nhập lại khi MB báo hết phiên) |
+| `maxCaptchaAttempts` | `number` | `4` | Số lần thử tối đa khi captcha bị từ chối (`GW283`) |
+| `fetchFn` | `Function` | `globalThis.fetch` | Hàm `fetch` tùy chỉnh (dùng khi cần gắn proxy hoặc logger) |
+| `wasm` | `object` | Tự tạo | Instance từ `createMbWasmEncryptor()` |
+| `vision` | `object` | Tự tạo | Instance từ `createMbVisionSolver()` hoặc bộ giải captcha tùy chỉnh |
 
-const client = new MbBankClient({
-  deviceId: process.env.MB_DEVICE_ID,
-});
+### Các phương thức chính
 
-try {
-  const today = formatMbDate();
-  const transactions = await client.getTransactionHistory({
-    username: process.env.MB_USERNAME,
-    password: process.env.MB_PASSWORD,
-    accountNo: process.env.MB_ACCOUNT_NO,
-    fromDate: today,
-    toDate: today,
-  });
+| Phương thức | Mô tả |
+| --- | --- |
+| `warmup(force?)` | Tải trang `/pl/login` và script `/akam` để khởi tạo cookie jar |
+| `getServerTime(deviceId?, force?)` | Lấy mốc thời gian máy chủ MB và tính độ lệch `DFT` |
+| `getCaptchaImage(deviceId?)` | Lấy chuỗi PNG base64 captcha mới |
+| `solveCaptcha(imageBase64)` | Giải ảnh captcha bằng bộ OpenCV + NumPy |
+| `login(opts?)` | Đăng nhập và lưu `sessionId` vào client |
+| `getBalance(opts?)` | Trả về dữ liệu số dư và danh sách tài khoản |
+| `getTransactionHistory({ accountNo, fromDate?, toDate? })` | Trả về mảng `transactionHistoryList` (`fromDate`/`toDate` nhận `Date`, timestamp hoặc `'DD/MM/YYYY'`) |
+| `request(path, payload?, opts?)` | Gọi POST có xác thực tới endpoint bất kỳ trên `online.mbbank.com.vn` |
+| `clearSession(clearCookies?)` | Xóa `sessionId` và cookie đang lưu trong bộ nhớ |
+| `close()` | Dừng tiến trình Python vision khi không còn dùng client |
 
-  for (const tx of transactions) {
-    if (Number(tx.creditAmount) > 0) {
-      console.log(tx.transactionDate, tx.creditAmount, tx.description);
-    }
-  }
-} finally {
-  client.close();
-}
-```
+### Hàm tiện ích
 
-### Theo dõi giao dịch tự động (Polling Watcher)
+- `formatMbDate(input?)`: Định dạng `Date` hoặc timestamp sang `'DD/MM/YYYY'` theo múi giờ `UTC+7`.
+- `parseMbTxTime(str, fallbackMs?)`: Chuyển chuỗi thời gian giao dịch của MB sang epoch ms.
+- `parseMbAmount(raw)`: Chuẩn hóa số tiền dạng chuỗi (kể cả có dấu phẩy) sang số nguyên.
+- `md5Hex(text)`, `generateMbDeviceId()`, `makeMbRefNo(userId?)`, `formatMbTimestamp()`.
 
-```js
-import { MbBankClient } from './src/index.mjs';
+---
 
-const client = new MbBankClient({
-  deviceId: process.env.MB_DEVICE_ID,
-});
+## Kiểm thử trực tiếp với API MB Bank
 
-const watcher = client.watchTransfers({
-  username: process.env.MB_USERNAME,
-  password: process.env.MB_PASSWORD,
-  accountNo: process.env.MB_ACCOUNT_NO,
-  intervalMs: 15000,
-  matchPattern: /NS[A-F0-9]{10}/gi,
-  onCredit: async (tx) => {
-    console.log('Nhan tien:', tx.amountVnd, tx.references, tx.refNo);
-  },
-  onError: (err, state) => {
-    console.error('Loi dong bo:', err.message, 'tam dung:', state.paused);
-  },
-});
+Chạy bộ test gọi thẳng API thật của MB Bank (`main.wasm`, warmup Akamai, `getServerTime`, `getCaptchaImage` + giải OpenCV/NumPy; nếu có `MB_USERNAME`, `MB_PASSWORD`, `MB_ACCOUNT_NO` trong `.env` sẽ chạy thêm `doLogin`, `getTransactionHistory`, `getBalance` và kiểm chứng tự đăng nhập lại khi phiên hết hạn):
 
-process.once('SIGINT', () => {
-  watcher.stop();
-  client.close();
-});
+```bash
+npm test
 ```
 
 ---
@@ -211,7 +230,7 @@ Kho mã nguồn đã đính kèm sẵn `vision/mb-templates.npz`. Nếu muốn t
 npm run build-templates
 ```
 
-Để kiểm tra trực tiếp một hoặc nhiều ảnh captcha PNG từ dòng lệnh:
+Chạy thử trực tiếp trên file PNG captcha từ dòng lệnh:
 
 ```bash
 python vision/mb-captcha.py path/to/captcha.png
@@ -221,22 +240,22 @@ python vision/mb-captcha.py path/to/captcha.png
 
 ## Bảng mã lỗi MB Bank thường gặp
 
-| Mã lỗi | Nguyên nhân | Cách xử lý |
+| Mã lỗi | Thuộc tính lỗi | Nguyên nhân và xử lý của thư viện |
 | --- | --- | --- |
-| `ACTPROT_002` | Server không giải mã được `dataEnc` do lệch `DFT` hoặc `main.wasm` vừa cập nhật | Client tự đồng bộ lại `getServerTime`, tải mới `main.wasm` (giới hạn 60s/lần) và thử lại một lần |
-| `GW283` | Mã captcha không khớp | Client tự động tải ảnh mới và thử lại tối đa 4 lần |
-| `GW17` / `GW18` / `GW21` / `GW59` | Sai thông tin đăng nhập, tài khoản bị khóa hoặc chưa kích hoạt Internet Banking | Kiểm tra lại tài khoản web và dấu nháy đơn trong shell; client ngắt cứng (`authFatal: true`) để tránh khóa tài khoản |
-| `GW912` / `GW913` / `GW925` | MB yêu cầu xác thực thiết bị lạ hoặc SmartOTP | Đăng nhập trên trình duyệt để tin cậy thiết bị hoặc truyền cố định `MB_DEVICE_ID` kèm `MB_FPR` |
-| `GW100` / `GW200` / `GW201` / `401` / `403` | Phiên hết hạn (idle > 1000s), bị đá phiên do đăng nhập nơi khác hoặc cookie Akamai hết hạn | Client xóa sạch cookie cũ, warmup lại và đăng nhập lại một lần theo cơ chế khóa đơn luồng |
-| `GW999` / `GW1010` / `5xx` / timeout | Hệ thống MB bảo trì hoặc lỗi mạng tạm thời | Watcher không ngắt cứng, tự giãn nhịp exponential backoff (15s đến 300s) cho tới khi MB hồi phục |
+| `ACTPROT_002` | Tự xử lý | Server không giải mã được `dataEnc` do lệch `DFT` hoặc `main.wasm` đổi bản build; tự đồng bộ lại `getServerTime`, tải `main.wasm` mới và thử lại |
+| `GW283` | Tự xử lý | Captcha không khớp; tự tải ảnh mới và thử lại tối đa `maxCaptchaAttempts` lần |
+| `GW100` / `GW200` / `GW201` / `401` / `403` | Tự xử lý | Phiên hết hạn, bị đá phiên do đăng nhập nơi khác hoặc cookie hết hạn; tự xóa cookie cũ và đăng nhập lại một lần theo khóa đơn luồng |
+| `GW17` / `GW18` / `GW21` / `GW59` | `authFatal: true` | Sai thông tin đăng nhập, tài khoản bị khóa hoặc chưa bật Internet Banking; ném lỗi ngay để ứng dụng phía trên xử lý |
+| `GW912` / `GW913` / `GW925` | `authFatal: true` | Yêu cầu xác thực thiết bị lạ hoặc SmartOTP; dùng cố định `deviceId` kèm `fpr` |
+| `GW999` / `GW1010` / `5xx` / timeout | `retryable: true` | Hệ thống MB bảo trì hoặc lỗi mạng tạm thời; thử lại 1 lần rồi ném lỗi để ứng dụng tự quyết định lịch gọi tiếp theo |
 
 ---
 
 ## Lưu ý bảo mật
 
 - Không commit file `.env`, file `.har` có chứa cookie phiên hoặc thông tin tài khoản thật lên kho công khai.
-- Giữ cố định một `MB_DEVICE_ID` cho mỗi môi trường chạy để tránh phát sinh cảnh báo đăng nhập từ thiết bị lạ.
-- Khi dùng cho mục đích đối soát đơn hàng thực tế, luôn lưu khóa giao dịch (`txKey` / `refNo`) có ràng buộc `UNIQUE` trong cơ sở dữ liệu và đối chiếu chặt chẽ cả mã nội dung chuyển khoản, số tiền thực nhận lẫn mốc thời gian tạo đơn.
+- Giữ cố định một `MB_DEVICE_ID` cho mỗi môi trường chạy để tránh phát sinh cảnh báo thiết bị lạ.
+- Tự đặt giãn cách hợp lý giữa các lần gọi (tránh spam request liên tục gây timeout hoặc bị Akamai chặn tạm thời).
 - Chỉ sử dụng mã nguồn này trên tài khoản ngân hàng thuộc quyền sở hữu hợp pháp của bạn.
 
 ---

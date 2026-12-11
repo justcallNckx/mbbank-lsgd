@@ -9,5 +9,4 @@ export {
   makeMbRefNo,
   parseMbTxTime,
   parseMbAmount,
-  extractReferences,
 } from './client.mjs';

@@ -6,7 +6,8 @@ const MB_ORIGIN = 'https://online.mbbank.com.vn';
 const MB_BASIC_AUTH = 'Basic RU1CUkVUQUlMV0VCOlNEMjM0ZGZnMzQlI0BGR0AzNHNmc2RmNDU4NDNm';
 const MB_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
 const ICT_OFFSET_MS = 7 * 3600 * 1000;
-const IDLE_REFRESH_MS = 13 * 60_000;
+const DEFAULT_IDLE_REFRESH_MS = 13 * 60_000;
+const DEFAULT_TIMEOUT_MS = 15_000;
 
 const AUTH_FATAL_CODES = new Set([
   'GW17', 'GW18', 'GW20', 'GW21', 'GW22', 'GW23', 'GW59',
@@ -34,7 +35,9 @@ export function formatMbTimestamp(ms = Date.now()) {
   return `${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}${cs}`;
 }
 
-export function formatMbDate(ms = Date.now()) {
+export function formatMbDate(input = Date.now()) {
+  if (typeof input === 'string') return input;
+  const ms = input instanceof Date ? input.getTime() : Number(input);
   const d = new Date(ms + ICT_OFFSET_MS);
   const p = (n) => String(n).padStart(2, '0');
   return `${p(d.getUTCDate())}/${p(d.getUTCMonth() + 1)}/${d.getUTCFullYear()}`;
@@ -66,15 +69,6 @@ export function parseMbAmount(raw) {
   return Number.isFinite(num) ? Math.round(num) : 0;
 }
 
-export function extractReferences(description, pattern = /NS[A-F0-9]{10}/gi) {
-  const raw = String(description || '').toUpperCase();
-  const found = new Set();
-  for (const m of raw.matchAll(pattern)) found.add(m[0].toUpperCase());
-  const collapsed = raw.replace(/[^A-Z0-9]/g, '');
-  for (const m of collapsed.matchAll(pattern)) found.add(m[0].toUpperCase());
-  return [...found];
-}
-
 function extractSetCookies(headers) {
   if (!headers) return [];
   if (typeof headers.getSetCookie === 'function') return headers.getSetCookie();
@@ -99,12 +93,29 @@ function isNetworkOrTransientHttp(status, err) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export class MbBankClient {
-  constructor({ fetchFn = fetch, wasm, vision, deviceId = '' } = {}) {
+  constructor({
+    username = '',
+    password = '',
+    deviceId = '',
+    fpr = '',
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    idleRefreshMs = DEFAULT_IDLE_REFRESH_MS,
+    maxCaptchaAttempts = 4,
+    fetchFn = fetch,
+    wasm,
+    vision,
+  } = {}) {
+    this.username = username;
+    this.password = password;
+    this.deviceId = deviceId || generateMbDeviceId();
+    this.fpr = fpr;
+    this.timeoutMs = Math.max(3000, Number(timeoutMs) || DEFAULT_TIMEOUT_MS);
+    this.idleRefreshMs = Number(idleRefreshMs) >= 0 ? Number(idleRefreshMs) : DEFAULT_IDLE_REFRESH_MS;
+    this.maxCaptchaAttempts = Math.max(1, Number(maxCaptchaAttempts) || 4);
     this.fetchFn = fetchFn;
     this.wasm = wasm || createMbWasmEncryptor({ fetchFn });
     this.vision = vision || createMbVisionSolver();
     this._ownVision = !vision;
-    this.deviceId = deviceId || generateMbDeviceId();
     this.cookies = new Map();
     this.dftKey = '0';
     this.dftAt = 0;
@@ -116,6 +127,16 @@ export class MbBankClient {
     this._recoverPromise = null;
     this._wasmRefreshedAt = 0;
     this._sessionFingerprint = '';
+  }
+
+  _resolveCreds(opts = {}) {
+    return {
+      username: opts.username ?? this.username,
+      password: opts.password ?? this.password,
+      deviceId: opts.deviceId || this.deviceId,
+      fpr: opts.fpr ?? this.fpr,
+      maxCaptchaAttempts: opts.maxCaptchaAttempts || this.maxCaptchaAttempts,
+    };
   }
 
   _credFingerprint({ username, password, deviceId }) {
@@ -156,7 +177,7 @@ export class MbBankClient {
     return /^ACTPROT/i.test(String(code || '')) || /can\s*not\s*decrypt|decrypt\s*data/i.test(String(msg || ''));
   }
 
-  _invalidateSession(clearCookies = true) {
+  clearSession(clearCookies = true) {
     this.sessionId = '';
     this.sessionAt = 0;
     this.lastActivityAt = 0;
@@ -221,7 +242,7 @@ export class MbBankClient {
         'user-agent': MB_USER_AGENT,
         ...(this._cookieHeader() ? { cookie: this._cookieHeader() } : {}),
       },
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(this.timeoutMs),
     });
     this._absorbCookies(res);
     const html = await res.text().catch(() => '');
@@ -235,7 +256,7 @@ export class MbBankClient {
           'user-agent': MB_USER_AGENT,
           ...(this._cookieHeader() ? { cookie: this._cookieHeader() } : {}),
         },
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(this.timeoutMs),
       }).catch(() => null);
       this._absorbCookies(akRes);
     }
@@ -253,7 +274,7 @@ export class MbBankClient {
           method: 'POST',
           headers: this._headers(refNo, deviceId, { 'content-type': 'application/json' }),
           body: JSON.stringify({ refNo: baseRef }),
-          signal: AbortSignal.timeout(8000),
+          signal: AbortSignal.timeout(this.timeoutMs),
         }),
       );
     };
@@ -279,7 +300,7 @@ export class MbBankClient {
           method: 'POST',
           headers: this._headers(refNo, deviceId),
           body: JSON.stringify({ refNo, deviceIdCommon: deviceId, sessionId: '' }),
-          signal: AbortSignal.timeout(10000),
+          signal: AbortSignal.timeout(this.timeoutMs),
         }),
       );
     };
@@ -297,7 +318,12 @@ export class MbBankClient {
     return out.data.imageString;
   }
 
-  async login({ username, password, deviceId = this.deviceId, fpr = '', maxCaptchaAttempts = 4 } = {}) {
+  async solveCaptcha(imageBase64) {
+    return this.vision.solveBase64(imageBase64);
+  }
+
+  async login(opts = {}) {
+    const { username, password, deviceId, fpr, maxCaptchaAttempts } = this._resolveCreds(opts);
     if (!username || !password) throw new Error('username and password are required');
     if (this.loginPromise) return this.loginPromise;
     this.loginPromise = (async () => {
@@ -309,7 +335,7 @@ export class MbBankClient {
 
       for (let attempt = 1; attempt <= maxCaptchaAttempts; attempt++) {
         const imgB64 = await this.getCaptchaImage(deviceId);
-        const cap = await this.vision.solveBase64(imgB64);
+        const cap = await this.solveCaptcha(imgB64);
         if (!cap?.ok || !cap.text || cap.text.length !== 6) {
           lastErr = Object.assign(new Error(cap?.error || 'OpenCV captcha vision incomplete'), { retryableCaptcha: true });
           continue;
@@ -331,7 +357,7 @@ export class MbBankClient {
             method: 'POST',
             headers: this._headers(refNo, deviceId),
             body: JSON.stringify(encBody),
-            signal: AbortSignal.timeout(12000),
+            signal: AbortSignal.timeout(this.timeoutMs),
           }),
         );
         const data = out.data;
@@ -397,7 +423,7 @@ export class MbBankClient {
       if (this.sessionId && failedSessionId && this.sessionId !== failedSessionId) {
         return this.sessionId;
       }
-      this._invalidateSession(true);
+      this.clearSession(true);
       await this.warmup(true);
       const res = await this.login(creds);
       return res.sessionId;
@@ -407,14 +433,14 @@ export class MbBankClient {
     return this._recoverPromise;
   }
 
-  async _authedPost(path, buildBody, { username, password, deviceId = this.deviceId, fpr = '' }) {
-    const creds = { username, password, deviceId, fpr };
+  async request(path, payload = {}, opts = {}) {
+    const creds = this._resolveCreds(opts);
     const fp = this._credFingerprint(creds);
     if (this.sessionId && this._sessionFingerprint && this._sessionFingerprint !== fp) {
-      this._invalidateSession(true);
+      this.clearSession(true);
     }
     const idleMs = this.lastActivityAt ? Date.now() - this.lastActivityAt : 0;
-    if (this.sessionId && idleMs > IDLE_REFRESH_MS) {
+    if (this.sessionId && this.idleRefreshMs > 0 && idleMs > this.idleRefreshMs) {
       await this._recoverSession(this.sessionId, creds);
     }
 
@@ -423,15 +449,20 @@ export class MbBankClient {
         await this.login(creds);
       }
       const usedSession = this.sessionId;
-      const refNo = makeMbRefNo(username);
-      const body = buildBody(refNo, usedSession, deviceId);
+      const refNo = makeMbRefNo(creds.username);
+      const body = {
+        ...payload,
+        sessionId: usedSession,
+        refNo,
+        deviceIdCommon: creds.deviceId,
+      };
       const out = await this._fetchJsonWithRetry(
         `${MB_ORIGIN}${path}`,
         () => ({
           method: 'POST',
-          headers: this._headers(refNo, deviceId, { RefNo: refNo, Deviceid: deviceId }),
+          headers: this._headers(refNo, creds.deviceId, { RefNo: refNo, Deviceid: creds.deviceId }),
           body: JSON.stringify(body),
-          signal: AbortSignal.timeout(12000),
+          signal: AbortSignal.timeout(this.timeoutMs),
         }),
       );
       return { ...out, usedSession };
@@ -445,38 +476,13 @@ export class MbBankClient {
     if (out.data?.result?.ok) {
       this.lastActivityAt = Date.now();
     }
-    return out;
-  }
-
-  async getTransactionHistory({ username, password, accountNo, fromDate, toDate, deviceId = this.deviceId, fpr = '' }) {
-    const out = await this._authedPost(
-      '/api/retail-transactionms/transactionms/get-account-transaction-history',
-      (refNo, sessionId, devId) => ({ accountNo, fromDate, toDate, sessionId, refNo, deviceIdCommon: devId }),
-      { username, password, deviceId, fpr },
-    );
     if (!out.data?.result?.ok) {
       const c = String(out.data?.result?.responseCode || out.status);
-      const m = out.data?.result?.message || 'Transaction history request failed';
-      throw Object.assign(new Error(`MB LSGD error (${c}): ${m}`), {
+      const m = out.data?.result?.message || `MB API error (${path})`;
+      throw Object.assign(new Error(`MB API error (${c}): ${m}`), {
         mbCode: c,
-        authFatal: AUTH_FATAL_CODES.has(c),
-        retryable: TRANSIENT_CODES.has(c) || isNetworkOrTransientHttp(out.status),
-      });
-    }
-    return Array.isArray(out.data.transactionHistoryList) ? out.data.transactionHistoryList : [];
-  }
-
-  async getBalance({ username, password, deviceId = this.deviceId, fpr = '' }) {
-    const out = await this._authedPost(
-      '/api/retail-accountms/accountms/getBalance',
-      (refNo, sessionId, devId) => ({ sessionId, refNo, deviceIdCommon: devId }),
-      { username, password, deviceId, fpr },
-    );
-    if (!out.data?.result?.ok) {
-      const c = String(out.data?.result?.responseCode || out.status);
-      const m = out.data?.result?.message || 'Balance request failed';
-      throw Object.assign(new Error(`MB balance error (${c}): ${m}`), {
-        mbCode: c,
+        status: out.status,
+        data: out.data,
         authFatal: AUTH_FATAL_CODES.has(c),
         retryable: TRANSIENT_CODES.has(c) || isNetworkOrTransientHttp(out.status),
       });
@@ -484,109 +490,22 @@ export class MbBankClient {
     return out.data;
   }
 
-  startKeepAlive({ username, password, deviceId = this.deviceId, fpr = '', intervalMs = 8 * 60_000, onError } = {}) {
-    const timer = setInterval(async () => {
-      if (!this.sessionId) return;
-      try {
-        await this.getBalance({ username, password, deviceId, fpr });
-      } catch (err) {
-        onError?.(err);
-      }
-    }, Math.max(60_000, intervalMs));
-    timer.unref?.();
-    return () => clearInterval(timer);
+  async getTransactionHistory({ accountNo, fromDate = formatMbDate(), toDate = formatMbDate(), ...opts } = {}) {
+    if (!accountNo) throw new Error('accountNo is required');
+    const data = await this.request(
+      '/api/retail-transactionms/transactionms/get-account-transaction-history',
+      {
+        accountNo,
+        fromDate: formatMbDate(fromDate),
+        toDate: formatMbDate(toDate),
+      },
+      opts,
+    );
+    return Array.isArray(data.transactionHistoryList) ? data.transactionHistoryList : [];
   }
 
-  watchTransfers({
-    username,
-    password,
-    accountNo,
-    fpr = '',
-    lookbackDays = 2,
-    intervalMs = 15000,
-    matchPattern = /NS[A-F0-9]{10}/gi,
-    skipInitial = false,
-    maxSeen = 5000,
-    onCredit,
-    onError,
-  }) {
-    const seen = new Set();
-    let busy = false;
-    let paused = false;
-    let firstPass = true;
-    let failStreak = 0;
-    let nextTimer = null;
-    let stopped = false;
-
-    const remember = (key) => {
-      seen.add(key);
-      while (seen.size > maxSeen) {
-        const oldest = seen.values().next().value;
-        seen.delete(oldest);
-      }
-    };
-
-    const schedule = (delayMs) => {
-      if (stopped || paused) return;
-      clearTimeout(nextTimer);
-      nextTimer = setTimeout(() => { void tick(); }, delayMs);
-      nextTimer.unref?.();
-    };
-
-    const tick = async () => {
-      if (busy || paused || stopped) return;
-      busy = true;
-      try {
-        const nowMs = Date.now();
-        const toDate = formatMbDate(nowMs);
-        const fromDate = formatMbDate(nowMs - Math.min(89, Math.max(0, lookbackDays - 1)) * 86400_000);
-        const list = await this.getTransactionHistory({ username, password, accountNo, fpr, fromDate, toDate });
-        failStreak = 0;
-        const emit = !(firstPass && skipInitial);
-        firstPass = false;
-        for (const tx of list) {
-          const credit = parseMbAmount(tx.creditAmount);
-          if (!(credit > 0)) continue;
-          const desc = `${tx.description || ''} ${tx.addDescription || ''}`.trim();
-          const txKey = tx.refNo ? `mb:${tx.refNo}` : `mb:${tx.transactionDate}:${credit}:${createHash('sha256').update(desc).digest('hex').slice(0, 12)}`;
-          if (seen.has(txKey)) continue;
-          remember(txKey);
-          if (!emit) continue;
-          const refs = extractReferences(desc, matchPattern);
-          await onCredit?.({
-            txKey,
-            refNo: tx.refNo || '',
-            amountVnd: credit,
-            description: desc,
-            references: refs,
-            transactionDate: tx.transactionDate || tx.postingDate || '',
-            timestampMs: parseMbTxTime(tx.transactionDate || tx.postingDate, nowMs),
-            raw: tx,
-          });
-        }
-        schedule(Math.max(10000, intervalMs));
-      } catch (err) {
-        failStreak++;
-        if (err?.authFatal) paused = true;
-        onError?.(err, { paused, failStreak });
-        if (!paused) {
-          const backoff = Math.min(300_000, Math.max(10000, intervalMs) * (2 ** Math.min(failStreak, 4)));
-          schedule(backoff);
-        }
-      } finally {
-        busy = false;
-      }
-    };
-
-    void tick();
-    return {
-      stop: () => {
-        stopped = true;
-        clearTimeout(nextTimer);
-      },
-      pollNow: tick,
-      isPaused: () => paused,
-    };
+  async getBalance(opts = {}) {
+    return this.request('/api/retail-accountms/accountms/getBalance', {}, opts);
   }
 
   close() {

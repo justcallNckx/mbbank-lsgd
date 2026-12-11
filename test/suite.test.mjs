@@ -7,9 +7,9 @@ import {
   MbBankClient,
   createMbVisionSolver,
   createMbWasmEncryptor,
-  extractReferences,
   formatMbDate,
   md5Hex,
+  parseMbAmount,
   parseMbTxTime,
 } from '../src/index.mjs';
 
@@ -31,9 +31,11 @@ function loadEnvFile() {
 
 loadEnvFile();
 
-test('helpers parse MB timestamps, MD5 hashes, and transfer references', () => {
+test('helpers parse MB timestamps, dates, amounts, and MD5 hashes', () => {
   assert.equal(md5Hex('hello'), '5d41402abc4b2a76b9719d911017c592');
-  assert.deepEqual(extractReferences('MBVCB.NS-A1B2C3D4E5.CT'), ['NSA1B2C3D4E5']);
+  assert.equal(parseMbAmount('104,000'), 104000);
+  assert.equal(formatMbDate('11/12/2026'), '11/12/2026');
+  assert.equal(formatMbDate(new Date(Date.UTC(2026, 11, 10, 12, 30, 0))), '10/12/2026');
   assert.equal(parseMbTxTime('10/12/2026 19:30:00'), Date.UTC(2026, 11, 10, 12, 30, 0));
 });
 
@@ -60,7 +62,7 @@ test('real MB Bank warmup, getServerTime DFT, getCaptchaImage, and OpenCV+NumPy 
     for (let i = 0; i < 3; i++) {
       const b64 = await client.getCaptchaImage();
       assert.ok(b64.length > 500);
-      const solved = await vision.solveBase64(b64);
+      const solved = await client.solveCaptcha(b64);
       assert.equal(solved.ok, true);
       assert.equal(solved.segments, 6);
       assert.match(solved.text, /^[0-9A-Za-z]{6}$/);
@@ -73,25 +75,27 @@ test('real MB Bank warmup, getServerTime DFT, getCaptchaImage, and OpenCV+NumPy 
 test('real MB Bank login, LSGD, getBalance, and live expired-session recovery', {
   skip: !(process.env.MB_USERNAME && process.env.MB_PASSWORD && process.env.MB_ACCOUNT_NO),
 }, async () => {
-  const client = new MbBankClient({ deviceId: process.env.MB_DEVICE_ID || '' });
+  const client = new MbBankClient({
+    username: process.env.MB_USERNAME,
+    password: process.env.MB_PASSWORD,
+    deviceId: process.env.MB_DEVICE_ID || '',
+    fpr: process.env.MB_FPR || '',
+  });
   try {
-    const creds = {
-      username: process.env.MB_USERNAME,
-      password: process.env.MB_PASSWORD,
-      accountNo: process.env.MB_ACCOUNT_NO,
-      fpr: process.env.MB_FPR || '',
-    };
-
     const today = formatMbDate();
-    const list = await client.getTransactionHistory({ ...creds, fromDate: today, toDate: today });
+    const list = await client.getTransactionHistory({
+      accountNo: process.env.MB_ACCOUNT_NO,
+      fromDate: today,
+      toDate: today,
+    });
     assert.ok(Array.isArray(list));
     assert.ok(client.sessionId.length > 10);
 
-    const bal1 = await client.getBalance(creds);
+    const bal1 = await client.getBalance();
     assert.equal(bal1.result?.ok, true);
 
     client.sessionId = 'expired-invalid-session-token';
-    const bal2 = await client.getBalance(creds);
+    const bal2 = await client.getBalance();
     assert.equal(bal2.result?.ok, true);
     assert.notEqual(client.sessionId, 'expired-invalid-session-token');
   } finally {
