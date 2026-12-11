@@ -1,4 +1,4 @@
-# mbbank-lsgd-vision
+# mbbank-lsgd
 
 Thư viện MB Bank Internet Banking cho Node.js và Python, không phụ thuộc package npm bên thứ ba và không cần trình duyệt headless. Thực thi trực tiếp module mã hóa Go WASM của MB Bank trong `node:vm`, giải captcha ảnh bằng thuật toán thị giác máy tính thuần OpenCV + NumPy, và cung cấp đầy đủ công cụ cho doanh nghiệp, hệ thống POS và loa đọc thông báo chuyển khoản thành công.
 
@@ -48,7 +48,7 @@ Thư viện MB Bank Internet Banking cho Node.js và Python, không phụ thuộ
 ## Cấu trúc thư mục
 
 ```text
-mbbank-lsgd-vision/
+mbbank-lsgd/
 ├── src/
 │   ├── index.mjs           Điểm xuất toàn bộ thư viện
 │   ├── client.mjs          MbBankClient, toàn bộ endpoint MB Bank và hàm parse/chuẩn hóa
@@ -82,8 +82,8 @@ mbbank-lsgd-vision/
 ## Cài đặt
 
 ```bash
-git clone https://github.com/justcallNckx/mbbank-lsgd-vision.git
-cd mbbank-lsgd-vision
+git clone https://github.com/justcallNckx/mbbank-lsgd.git
+cd mbbank-lsgd
 python -m venv .venv
 ```
 

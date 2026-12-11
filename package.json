@@ -1,5 +1,5 @@
 {
-  "name": "mbbank-lsgd-vision",
+  "name": "mbbank-lsgd",
   "version": "1.0.0",
   "description": "Standalone MB Bank transaction history checker using official Go WASM encryption and algorithmic OpenCV + NumPy captcha recognition.",
   "type": "module",
