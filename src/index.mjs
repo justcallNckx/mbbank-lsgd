@@ -8,5 +8,6 @@ export {
   generateMbDeviceId,
   makeMbRefNo,
   parseMbTxTime,
+  parseMbAmount,
   extractReferences,
 } from './client.mjs';

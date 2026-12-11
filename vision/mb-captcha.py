@@ -323,7 +323,7 @@ def solve_image_bgr(img_bgr: np.ndarray, atlas: dict, expected_len: int = 6) -> 
     avg_conf = round(sum(confs_out) / len(confs_out), 3) if confs_out else 0.0
     ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return {
-        "ok": len(text) >= 4,
+        "ok": len(text) == expected_len,
         "text": text,
         "confidence": avg_conf,
         "charConfs": confs_out,

@@ -29,7 +29,8 @@ Dự án tách bạch hai lớp xử lý để giữ tốc độ phản hồi th
 | Mã hóa request (`dataEnc`) | Thực thi Go `main.wasm` + `scripts.js` trong sandbox `node:vm` (`window.bder`) | Tự đồng bộ bản build mới qua `npm run sync-wasm`, không dùng Puppeteer/Playwright |
 | Đồng bộ thời gian (`DFT`) | Tính độ lệch giây `Number(timeStamp) - Math.floor(Date.now() / 1000)` từ `getServerTime` | Tránh lỗi giải mã `ACTPROT_002` khi đồng hồ máy chủ lệch so với MB |
 | Giải captcha ảnh | Python worker chạy bền qua `stdin/stdout` JSON-lines với OpenCV + NumPy | Tốc độ ~3-5 ms cho ảnh tách rời, không tốn phí API và không nạp trọng số mạng nơ-ron |
-| An toàn tài khoản | Tự retry tối đa 4 lần khi gặp lỗi captcha (`GW283`), ngắt cứng ngay khi gặp lỗi xác thực (`GW21`, OTP) | Ngăn vòng lặp đăng nhập sai gây khóa tài khoản ngân hàng |
+| An toàn tài khoản | Tự retry tối đa 4 lần khi gặp `GW283`, tự tải mới `main.wasm` khi gặp `ACTPROT_002`, backoff khi MB bảo trì (`5xx`/`GW999`), và chỉ ngắt cứng khi gặp lỗi xác thực (`GW17`, `GW18`, `GW21`, `GW59`, OTP) | Ngăn vòng lặp đăng nhập sai gây khóa tài khoản mà không tắt nhầm khi mạng chập chờn |
+| Duy trì phiên | Chủ động làm mới phiên sau 13 phút rảnh (dưới ngưỡng 1000 giây của MB), khóa đơn luồng chống đá phiên chéo khi nhiều request đồng thời hết hạn, và hỗ trợ `startKeepAlive()` | Tránh hiện tượng bị out phiên đột ngột trong quá trình polling dài hạn |
 | Phụ thuộc Node.js | Không dùng package bên thứ ba (`dependencies` rỗng) | Sử dụng hoàn toàn API chuẩn của Node.js >= 20 (`fetch`, `node:vm`, `node:crypto`) |
 
 ---
@@ -222,11 +223,12 @@ python vision/mb-captcha.py path/to/captcha.png
 
 | Mã lỗi | Nguyên nhân | Cách xử lý |
 | --- | --- | --- |
-| `ACTPROT_002` | Server không giải mã được `dataEnc` do sai `DFT` hoặc `main.wasm` cũ | Chạy `npm run sync-wasm` để tải bản `main.wasm` mới nhất |
+| `ACTPROT_002` | Server không giải mã được `dataEnc` do lệch `DFT` hoặc `main.wasm` vừa cập nhật | Client tự đồng bộ lại `getServerTime`, tải mới `main.wasm` (giới hạn 60s/lần) và thử lại một lần |
 | `GW283` | Mã captcha không khớp | Client tự động tải ảnh mới và thử lại tối đa 4 lần |
-| `GW21` | Sai tên đăng nhập hoặc mật khẩu Internet Banking | Kiểm tra lại tài khoản web và dấu nháy đơn trong shell; client tự dừng để tránh khóa tài khoản |
-| `GW912` | MB yêu cầu xác thực thiết bị lạ / OTP | Đăng nhập trên trình duyệt để tin cậy thiết bị hoặc truyền cố định `MB_DEVICE_ID` kèm `MB_FPR` |
-| `GW200` / `GW201` | Hết hạn `sessionId` | Client tự xóa phiên cũ, đăng nhập lại một lần và gọi tiếp LSGD |
+| `GW17` / `GW18` / `GW21` / `GW59` | Sai thông tin đăng nhập, tài khoản bị khóa hoặc chưa kích hoạt Internet Banking | Kiểm tra lại tài khoản web và dấu nháy đơn trong shell; client ngắt cứng (`authFatal: true`) để tránh khóa tài khoản |
+| `GW912` / `GW913` / `GW925` | MB yêu cầu xác thực thiết bị lạ hoặc SmartOTP | Đăng nhập trên trình duyệt để tin cậy thiết bị hoặc truyền cố định `MB_DEVICE_ID` kèm `MB_FPR` |
+| `GW100` / `GW200` / `GW201` / `401` / `403` | Phiên hết hạn (idle > 1000s), bị đá phiên do đăng nhập nơi khác hoặc cookie Akamai hết hạn | Client xóa sạch cookie cũ, warmup lại và đăng nhập lại một lần theo cơ chế khóa đơn luồng |
+| `GW999` / `GW1010` / `5xx` / timeout | Hệ thống MB bảo trì hoặc lỗi mạng tạm thời | Watcher không ngắt cứng, tự giãn nhịp exponential backoff (15s đến 300s) cho tới khi MB hồi phục |
 
 ---
 

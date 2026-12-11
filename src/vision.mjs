@@ -104,10 +104,7 @@ export function createMbVisionSolver({ scriptPath = DEFAULT_SCRIPT, pythonBin = 
     return readyPromise;
   }
 
-  async function solveBase64(imageBase64, timeoutMs = 8000) {
-    if (!imageBase64 || typeof imageBase64 !== 'string') {
-      throw new Error('imageBase64 is required');
-    }
+  async function solveOnce(imageBase64, timeoutMs) {
     await startProcess();
     if (!child || !child.stdin?.writable) {
       throw new Error('Vision worker stdin unavailable');
@@ -121,6 +118,22 @@ export function createMbVisionSolver({ scriptPath = DEFAULT_SCRIPT, pythonBin = 
       pending.set(id, { resolve: resolveSolve, reject: rejectSolve, timer });
       child.stdin.write(`${JSON.stringify({ id, imageBase64 })}\n`);
     });
+  }
+
+  async function solveBase64(imageBase64, timeoutMs = 8000) {
+    if (!imageBase64 || typeof imageBase64 !== 'string') {
+      throw new Error('imageBase64 is required');
+    }
+    try {
+      return await solveOnce(imageBase64, timeoutMs);
+    } catch (err) {
+      if (child) {
+        try { child.kill(); } catch {}
+        child = null;
+      }
+      readyPromise = null;
+      return solveOnce(imageBase64, timeoutMs);
+    }
   }
 
   function stop() {

@@ -6,6 +6,7 @@ import vm from 'node:vm';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ASSET_DIR = resolve(__dirname, '..', 'assets');
 const MB_ORIGIN = 'https://online.mbbank.com.vn';
+const MB_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
 
 function createWasmSandbox(wasmBuf) {
   const sandbox = {
@@ -85,10 +86,11 @@ export function createMbWasmEncryptor({ assetDir = DEFAULT_ASSET_DIR, fetchFn = 
   }
 
   async function refreshAssets() {
+    const uaHeaders = { 'user-agent': MB_USER_AGENT };
     const htmlRes = await fetchFn(`${MB_ORIGIN}/pl/login?returnUrl=%2F`, {
       headers: {
         accept: 'text/html',
-        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36',
+        ...uaHeaders,
       },
       signal: AbortSignal.timeout(12000),
     });
@@ -98,18 +100,19 @@ export function createMbWasmEncryptor({ assetDir = DEFAULT_ASSET_DIR, fetchFn = 
     if (!scrMatch) throw new Error('Could not locate scripts.<hash>.js in MB login HTML');
     const scrUrl = scrMatch[1].startsWith('http') ? scrMatch[1] : `${MB_ORIGIN}/${scrMatch[1].replace(/^\/+/, '')}`;
     const [scrRes, wasmRes] = await Promise.all([
-      fetchFn(scrUrl, { signal: AbortSignal.timeout(12000) }),
-      fetchFn(`${MB_ORIGIN}/assets/wasm/main.wasm`, { signal: AbortSignal.timeout(20000) }),
+      fetchFn(scrUrl, { headers: uaHeaders, signal: AbortSignal.timeout(12000) }),
+      fetchFn(`${MB_ORIGIN}/assets/wasm/main.wasm`, { headers: uaHeaders, signal: AbortSignal.timeout(20000) }),
     ]);
     if (!scrRes.ok || !wasmRes.ok) {
       throw new Error(`Failed to download MB WASM assets (scripts=${scrRes.status}, wasm=${wasmRes.status})`);
     }
     const scriptsCode = await scrRes.text();
     const wasmBuf = Buffer.from(await wasmRes.arrayBuffer());
+    const booted = await bootFromBuffers(scriptsCode, wasmBuf);
     mkdirSync(assetDir, { recursive: true });
     writeFileSync(resolve(assetDir, 'scripts.js'), scriptsCode, 'utf8');
     writeFileSync(resolve(assetDir, 'main.wasm'), wasmBuf);
-    return bootFromBuffers(scriptsCode, wasmBuf);
+    return booted;
   }
 
   async function ensureReady() {
@@ -119,7 +122,11 @@ export function createMbWasmEncryptor({ assetDir = DEFAULT_ASSET_DIR, fetchFn = 
       const scriptsPath = resolve(assetDir, 'scripts.js');
       const wasmPath = resolve(assetDir, 'main.wasm');
       if (existsSync(scriptsPath) && existsSync(wasmPath)) {
-        return bootFromBuffers(readFileSync(scriptsPath, 'utf8'), readFileSync(wasmPath));
+        try {
+          return await bootFromBuffers(readFileSync(scriptsPath, 'utf8'), readFileSync(wasmPath));
+        } catch {
+          return refreshAssets();
+        }
       }
       return refreshAssets();
     })().finally(() => {
